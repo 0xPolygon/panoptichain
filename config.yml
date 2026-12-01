@@ -236,8 +236,9 @@
     ## How many full blocks the block backfill requests per JSON-RPC batch.
     ## Geth-based nodes cap a batch response at 25MB, so keep this times the
     ## largest expected block size under that. A batch that comes back too large
-    ## or fails is halved for the rest of the cycle, so an oversized value is
-    ## slower, not broken. Must be between 1 and 128 (the block buffer size).
+    ## or is rejected is halved for the rest of the cycle (down to plain calls),
+    ## so an oversized value is slower, not broken; a transient gateway error
+    ## retries the same size. Must be between 1 and 128 (the block buffer size).
     ##
     ## @param account_balance_timeout - string - optional - default 10s
     ## @env PANOPTICHAIN_PROVIDERS_RPC_0_ACCOUNT_BALANCE_TIMEOUT - string - optional - default 10s

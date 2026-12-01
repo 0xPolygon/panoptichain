@@ -29,7 +29,8 @@ const DefaultAccountBalanceBatchSize uint64 = 1000
 // a batch response at 25MB; measured 2026-12-01, Amoy blocks under load were
 // ~0.8MB, so 32 of them hit the cap, while Polygon Mainnet and Ethereum ran
 // ~0.25MB and ~0.5MB. 10 leaves room for blocks to grow 3x. The backfill halves
-// the batch when elements fail, so an oversized batch degrades rather than fails.
+// the batch when the response is too large or the batch is rejected, so an
+// oversized batch degrades rather than fails.
 const DefaultBlockBatchSize uint64 = 10
 
 // DefaultAccountBalanceTimeout bounds how long the account-balance fetch may run

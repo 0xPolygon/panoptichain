@@ -50,6 +50,11 @@ type fakeChain struct {
 	rejectBatches bool
 	// failBatches fails that many batch requests with HTTP 502, then recovers.
 	failBatches int
+	// batchAsObject answers every batch with a single error object and HTTP
+	// 200, as some endpoints without batch support do.
+	batchAsObject bool
+	// rateLimitBatches answers every batch with HTTP 429.
+	rateLimitBatches bool
 	// tooLargeAt answers these heights with "response too large" in a batch.
 	tooLargeAt  map[uint64]bool
 	singleAsked []uint64
@@ -196,6 +201,15 @@ func (f *fakeChain) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			f.singleAsked = append(f.singleAsked, n)
 			f.mu.Unlock()
 		}
+	}
+	if batch && f.batchAsObject {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch requests are not supported"}}`))
+		return
+	}
+	if batch && f.rateLimitBatches {
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		return
 	}
 	if batch && f.failBatches > 0 {
 		f.mu.Lock()
@@ -798,5 +812,67 @@ func TestRPCMissedBlockProposal_BatchesRejectedFallsBack(t *testing.T) {
 	got := chain.asked(&chain.proposerAsked)
 	if want := []uint64{1001, 1002, 1003, 1001, 1002, 1003}; !slices.Equal(got, want) {
 		t.Fatalf("proposer requests %v, want the batch then %v alone", got, want[3:])
+	}
+}
+
+// An endpoint that answers a batch with one error object (HTTP 200) has no
+// batch support: the backfill must shrink to plain calls, not retry forever.
+func TestRPCFillRange_NonBatchResponseFallsBackToSingleCalls(t *testing.T) {
+	chain := &fakeChain{batchAsObject: true}
+	r, c := newBackfillProvider(t, chain, 1020)
+
+	r.fillRange(context.Background(), 1000, c)
+
+	if got, want := buffered(r, 1000, 1020), ascending(1001, 1020); !slices.Equal(got, want) {
+		t.Fatalf("buffered %v, want every block %v", got, want)
+	}
+}
+
+// A rate-limited endpoint is not retried in a loop: the backfill stops for
+// this cycle after the first 429.
+func TestRPCFillRange_RateLimitedStops(t *testing.T) {
+	chain := &fakeChain{rateLimitBatches: true}
+	r, c := newBackfillProvider(t, chain, 1020)
+
+	r.fillRange(context.Background(), 1000, c)
+
+	if got := chain.batches(); !slices.Equal(got, []int{10}) {
+		t.Fatalf("batch sizes = %v, want one batch and then stop", got)
+	}
+}
+
+// Blocks already buffered from the cycle before (a lagging node briefly
+// reported a lower head) are not fetched again, wherever they fall.
+func TestRPCFillRange_SkipsBufferedBlocks(t *testing.T) {
+	chain := &fakeChain{}
+	r, c := newBackfillProvider(t, chain, 1005)
+	for i := uint64(991); i <= 1000; i++ {
+		r.blockBuffer.PutBlock(types.NewBlockWithHeader(testHeader(i)))
+	}
+
+	r.fillRange(context.Background(), 990, c)
+
+	if got, want := chain.asked(&chain.fullAsked), descending(1005, 1001); !slices.Equal(got, want) {
+		t.Fatalf("requested %v, want only the unbuffered %v", got, want)
+	}
+}
+
+// Once batches are rejected, the rest of the scan uses plain calls rather
+// than trying (and failing) a batch for every chunk.
+func TestRPCMissedBlockProposal_RemembersRejectedBatches(t *testing.T) {
+	chain := &fakeChain{rejectBatches: true}
+	r, c := newBackfillProvider(t, chain, 1040)
+	r.prevBlockNumber = 1000
+	for i := uint64(1001); i <= 1040; i++ {
+		r.blockBuffer.PutBlock(types.NewBlockWithHeader(testHeader(i)))
+	}
+
+	if err := r.refreshMissedBlockProposal(context.Background(), c); err != nil {
+		t.Fatalf("refreshMissedBlockProposal: %v", err)
+	}
+
+	// One rejected batch of 32, then 40 plain calls.
+	if got := len(chain.asked(&chain.proposerAsked)); got != proposerBatchSize+40 {
+		t.Fatalf("proposer requests = %d, want %d (one batch, then plain calls)", got, proposerBatchSize+40)
 	}
 }

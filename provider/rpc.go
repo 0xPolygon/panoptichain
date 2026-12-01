@@ -981,9 +981,11 @@ func (r *RPCProvider) refreshFinalizedCheckpoint(ctx context.Context, c *ethclie
 // buffer window and by a share of the cycle deadline (see scan.go).
 //
 // Blocks are requested in JSON-RPC batches: one round trip per block is what
-// let heavy blocks spend the cycle. A batch whose response is too large, or
-// that fails outright, is halved for the rest of the backfill; an element that
-// fails on its own is retried alone before it counts as a failed fetch.
+// let heavy blocks spend the cycle. A batch that is rejected (too large, a 4xx,
+// or no batch support) is halved for the rest of the backfill, down to plain
+// calls; a transient failure (5xx, reset) retries the same batch; a 429 stops
+// the backfill for this cycle. An element that fails on its own is retried
+// alone before it counts as a failed fetch.
 //
 // Newest first: when the budget runs out the gap falls on the oldest blocks.
 // The height gauge is set from the last block published, so a gap at the new
@@ -1022,35 +1024,52 @@ func (r *RPCProvider) fillRange(ctx context.Context, start uint64, c *ethclient.
 			return
 		}
 
-		lo := first
-		if hi-first+1 > uint64(batchSize) {
-			lo = hi - uint64(batchSize) + 1
+		// The next batchSize blocks at or below hi that are not buffered yet. A
+		// lagging node that briefly reported a lower head leaves blocks from the
+		// cycle before in the buffer; they are not fetched again.
+		var nums []uint64
+		lo := hi
+		for {
+			if _, err := r.blockBuffer.GetBlock(lo); err != nil {
+				nums = append(nums, lo)
+			}
+			if len(nums) == batchSize || lo == first {
+				break
+			}
+			lo--
+		}
+		if len(nums) == 0 {
+			return
 		}
 
 		var blocks []blockResult
-		if hi == lo {
+		if len(nums) == 1 {
 			// A plain call, not a batch of one: some endpoints reject batches.
-			block, err := r.getBlock(ctx, c, hi)
-			blocks = []blockResult{{number: hi, block: block, err: err}}
+			block, err := r.getBlock(ctx, c, nums[0])
+			blocks = []blockResult{{number: nums[0], block: block, err: err}}
 		} else {
 			var err error
-			blocks, err = r.getBlocks(ctx, c, hi, lo)
+			blocks, err = r.getBlocks(ctx, c, nums)
 			if err != nil {
 				if ctx.Err() != nil {
 					continue // reported at the top of the next iteration
 				}
-				if isBatchRejected(err) {
-					// Too large, or batches unsupported: halving reaches a plain
-					// call within a few steps.
-					batchSize = max(batchSize/2, 1)
-					r.logger.Warn().Err(err).Int("batch_size", batchSize).Msg("Block batch rejected; retrying smaller")
-					continue
-				}
-				// A transient failure (5xx, reset, timeout): retry the same batch,
-				// counted against the same limits as a failed block.
-				if errs.failBatch(r.logger, hi, lo, first, err) {
+				if isRateLimited(err) {
+					r.logger.Warn().Err(err).Msg("Block backfill rate limited; stopping for this cycle")
 					return
 				}
+				if isTransient(err) {
+					// 5xx, reset, timeout: retry the same batch, counted against the
+					// same limits as a failed block.
+					if errs.failBatch(r.logger, hi, lo, first, err) {
+						return
+					}
+					continue
+				}
+				// Too large, a 4xx, or not a batch response at all (no batch
+				// support): halving reaches a plain call within a few steps.
+				batchSize = max(batchSize/2, 1)
+				r.logger.Warn().Err(err).Int("batch_size", batchSize).Msg("Block batch rejected; retrying smaller")
 				continue
 			}
 		}
@@ -1117,17 +1136,17 @@ type blockResult struct {
 	err    error
 }
 
-// getBlocks fetches the full blocks hi down to lo in one JSON-RPC batch,
-// newest first. A non-nil error means the batch as a whole failed; otherwise
-// each result carries its own block or error.
-func (r *RPCProvider) getBlocks(ctx context.Context, c *ethclient.Client, hi, lo uint64) ([]blockResult, error) {
-	n := int(hi - lo + 1)
+// getBlocks fetches the given full blocks in one JSON-RPC batch. A non-nil
+// error means the batch as a whole failed; otherwise each result carries its
+// own block or error.
+func (r *RPCProvider) getBlocks(ctx context.Context, c *ethclient.Client, nums []uint64) ([]blockResult, error) {
+	n := len(nums)
 	raws := make([]json.RawMessage, n)
 	reqs := make([]rpc.BatchElem, n)
-	for i := range reqs {
+	for i, num := range nums {
 		reqs[i] = rpc.BatchElem{
 			Method: "eth_getBlockByNumber",
-			Args:   []any{hexutil.EncodeUint64(hi - uint64(i)), true},
+			Args:   []any{hexutil.EncodeUint64(num), true},
 			Result: &raws[i],
 		}
 	}
@@ -1138,7 +1157,7 @@ func (r *RPCProvider) getBlocks(ctx context.Context, c *ethclient.Client, hi, lo
 
 	results := make([]blockResult, n)
 	for i := range reqs {
-		results[i].number = hi - uint64(i)
+		results[i].number = nums[i]
 		if reqs[i].Error != nil {
 			results[i].err = reqs[i].Error
 			continue
@@ -1267,6 +1286,7 @@ func (r *RPCProvider) refreshMissedBlockProposal(ctx context.Context, c *ethclie
 		}
 	}
 
+	batchesRejected := false
 	for start := 0; start < len(blocks); start += proposerBatchSize {
 		batch := blocks[start:min(start+proposerBatchSize, len(blocks))]
 		if scanDeadlineReached(r.logger, ctx, batch[0].NumberU64(), r.blockNumber, "missed_block_proposal") {
@@ -1283,12 +1303,18 @@ func (r *RPCProvider) refreshMissedBlockProposal(ctx context.Context, c *ethclie
 			}
 		}
 
-		if err := c.Client().BatchCallContext(ctx, reqs); err != nil {
-			if ctx.Err() != nil || !isBatchRejected(err) {
+		var err error
+		if !batchesRejected {
+			err = c.Client().BatchCallContext(ctx, reqs)
+		}
+		if batchesRejected || err != nil {
+			if err != nil && (ctx.Err() != nil || isTransient(err) || isRateLimited(err)) {
 				r.logger.Warn().Err(err).Msg("Failed to execute request for snapshot proposer sequence")
 				return err
 			}
-			// Batches rejected: one plain call per block, as before batching.
+			// Batches rejected: one plain call per block, as before batching,
+			// for the rest of this scan.
+			batchesRejected = true
 			for i := range reqs {
 				if scanDeadlineReached(r.logger, ctx, batch[i].NumberU64(), r.blockNumber, "missed_block_proposal") {
 					return nil

@@ -331,10 +331,20 @@ func (h *HeimdallProvider) refreshBlockBuffer(ctx context.Context) uint64 {
 }
 
 func (h *HeimdallProvider) getBlock(ctx context.Context, height uint64) *observer.HeimdallBlock {
+	block, err := h.fetchBlock(ctx, height)
+	if err != nil {
+		h.logger.Warn().Err(err).Msg("Failed to get Heimdall block")
+		return nil
+	}
+	return block
+}
+
+// fetchBlock fetches one Heimdall block (0 is the latest), returning why it
+// failed rather than logging it, for callers that record failures themselves.
+func (h *HeimdallProvider) fetchBlock(ctx context.Context, height uint64) (*observer.HeimdallBlock, error) {
 	path, err := url.JoinPath(h.tendermintURL, "block")
 	if err != nil {
-		h.logger.Error().Err(err).Msg("Failed to join path when fetching Heimdall block")
-		return nil
+		return nil, fmt.Errorf("failed to join path when fetching Heimdall block: %w", err)
 	}
 
 	if height > 0 {
@@ -342,13 +352,11 @@ func (h *HeimdallProvider) getBlock(ctx context.Context, height uint64) *observe
 	}
 
 	var block observer.HeimdallBlock
-	err = api.GetJSON(ctx, path, &block)
-	if err != nil {
-		h.logger.Warn().Err(err).Msg("Failed to get Heimdall block")
-		return nil
+	if err := api.GetJSON(ctx, path, &block); err != nil {
+		return nil, err
 	}
 
-	return &block
+	return &block, nil
 }
 
 // bufferedBlock returns block i from the in-cycle block buffer (populated by
@@ -437,12 +445,12 @@ func (h *HeimdallProvider) fillRange(ctx context.Context, start uint64) {
 			continue
 		}
 
-		block := h.getBlock(ctx, i)
-		if block == nil {
+		block, err := h.fetchBlock(ctx, i)
+		if err != nil {
 			if ctx.Err() != nil {
 				continue // reported at the top of the next iteration
 			}
-			if errs.fail(h.logger, i, first, errors.New("block fetch failed")) {
+			if errs.fail(h.logger, i, first, err) {
 				return
 			}
 			continue

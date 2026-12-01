@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -340,20 +342,41 @@ func TestIsResponseTooLarge(t *testing.T) {
 	}
 }
 
-func TestIsBatchRejected(t *testing.T) {
+func TestBatchErrorClassification(t *testing.T) {
+	tooLarge := rpcCodeError{code: gethResponseTooLarge, msg: "response too large"}
 	for _, tc := range []struct {
-		err  error
-		want bool
+		name                           string
+		err                            error
+		tooLarge, transient, rateLimit bool
 	}{
-		{errors.New("response too large"), true},
-		{rpc.HTTPError{StatusCode: http.StatusRequestEntityTooLarge}, true},
-		{rpc.HTTPError{StatusCode: http.StatusBadRequest}, true},
-		{rpc.HTTPError{StatusCode: http.StatusTooManyRequests}, false},
-		{rpc.HTTPError{StatusCode: http.StatusBadGateway}, false},
-		{errors.New("connection reset by peer"), false},
+		{"geth -32003", tooLarge, true, false, false},
+		{"413", rpc.HTTPError{StatusCode: http.StatusRequestEntityTooLarge}, true, false, false},
+		{"other 4xx", rpc.HTTPError{StatusCode: http.StatusBadRequest}, false, false, false},
+		{"429", rpc.HTTPError{StatusCode: http.StatusTooManyRequests}, false, false, true},
+		{"502", rpc.HTTPError{StatusCode: http.StatusBadGateway}, false, true, false},
+		{"reset", syscall.ECONNRESET, false, true, false},
+		{"eof", io.ErrUnexpectedEOF, false, true, false},
+		{"not a batch response", errors.New("json: cannot unmarshal object into Go value of type []*rpc.jsonrpcMessage"), false, false, false},
+		{"unrelated 'too large' text", errors.New("block range too large"), false, false, false},
 	} {
-		if got := isBatchRejected(tc.err); got != tc.want {
-			t.Errorf("isBatchRejected(%v) = %v, want %v", tc.err, got, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isResponseTooLarge(tc.err); got != tc.tooLarge {
+				t.Errorf("isResponseTooLarge = %v, want %v", got, tc.tooLarge)
+			}
+			if got := isTransient(tc.err); got != tc.transient {
+				t.Errorf("isTransient = %v, want %v", got, tc.transient)
+			}
+			if got := isRateLimited(tc.err); got != tc.rateLimit {
+				t.Errorf("isRateLimited = %v, want %v", got, tc.rateLimit)
+			}
+		})
 	}
 }
+
+type rpcCodeError struct {
+	code int
+	msg  string
+}
+
+func (e rpcCodeError) Error() string  { return e.msg }
+func (e rpcCodeError) ErrorCode() int { return e.code }

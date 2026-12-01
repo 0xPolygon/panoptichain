@@ -3,8 +3,11 @@ package provider
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ethereum/go-ethereum/rpc"
@@ -71,7 +74,7 @@ func scanDeadlineReached(logger zerolog.Logger, ctx context.Context, from, to ui
 	return true
 }
 
-// fetchErrors counts a backfill's consecutive failed block fetches.
+// fetchErrors counts a backfill's consecutive failed fetches.
 type fetchErrors struct {
 	n         int
 	succeeded bool
@@ -84,43 +87,25 @@ func (f *fetchErrors) ok() {
 
 // fail records a failed fetch of block number, which is skipped and not
 // retried (the next cycle starts after this head), and reports whether the
-// backfill should stop: maxConsecutiveFetchErrors in a row means the endpoint
-// is down. Failures before the first success are usually a load-balanced node
-// that has not reached the head yet, so they get maxLeadingFetchErrors.
+// backfill should stop.
 func (f *fetchErrors) fail(logger zerolog.Logger, number, first uint64, err error) bool {
-	f.n++
 	logger.Warn().Err(err).Uint64("block_number", number).Msg("Failed to get block; skipping")
-
-	limit := maxConsecutiveFetchErrors
-	if !f.succeeded {
-		limit = maxLeadingFetchErrors
-	}
-	if f.n < limit {
-		return false
-	}
-
-	logger.Warn().
-		Uint64("from", first).
-		Uint64("to", number).
-		Msg("Block backfill stopped after consecutive fetch errors")
-	return true
-}
-
-// isResponseTooLarge reports whether a batch element failed because the
-// node's batch response cap was reached (geth: -32003 "response too large"),
-// which a smaller batch fixes. Other per-element failures, like a not-found
-// head, say nothing about the batch size.
-func isResponseTooLarge(err error) bool {
-	return err != nil && strings.Contains(strings.ToLower(err.Error()), "too large")
+	return f.exceeded(logger, first, number)
 }
 
 // failBatch records a whole batch [lo, hi] that failed transiently and will be
-// retried as is, and reports whether the backfill should stop, under the same
-// limits as failed blocks.
+// retried as is, and reports whether the backfill should stop.
 func (f *fetchErrors) failBatch(logger zerolog.Logger, hi, lo, first uint64, err error) bool {
-	f.n++
 	logger.Warn().Err(err).Uint64("from", lo).Uint64("to", hi).Msg("Block batch failed; retrying")
+	return f.exceeded(logger, first, hi)
+}
 
+// exceeded counts one failure and reports whether the run has reached the
+// limit: maxConsecutiveFetchErrors in a row once a fetch has succeeded (the
+// endpoint is down), or maxLeadingFetchErrors before any has (usually a
+// load-balanced node that has not reached the head yet).
+func (f *fetchErrors) exceeded(logger zerolog.Logger, first, at uint64) bool {
+	f.n++
 	limit := maxConsecutiveFetchErrors
 	if !f.succeeded {
 		limit = maxLeadingFetchErrors
@@ -131,23 +116,53 @@ func (f *fetchErrors) failBatch(logger zerolog.Logger, hi, lo, first uint64, err
 
 	logger.Warn().
 		Uint64("from", first).
-		Uint64("to", hi).
+		Uint64("to", at).
 		Msg("Block backfill stopped after consecutive fetch errors")
 	return true
 }
 
-// isBatchRejected reports whether a whole batch failed in a way a smaller batch
-// fixes: the response was too large, or the endpoint refused the request (4xx,
-// which is how gateways without batch support or with a size cap answer).
-// Anything else (5xx, a reset, a timeout) is transient and says nothing about
-// the batch size.
-func isBatchRejected(err error) bool {
-	if isResponseTooLarge(err) {
+// gethResponseTooLarge is the JSON-RPC error code geth returns for batch
+// elements past its response size cap.
+const gethResponseTooLarge = -32003
+
+// isResponseTooLarge reports whether a batch element failed because the
+// node's batch response cap was reached, which a smaller batch fixes. Other
+// per-element failures, like a not-found head, say nothing about batch size.
+func isResponseTooLarge(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rpcErr rpc.Error
+	if errors.As(err, &rpcErr) && rpcErr.ErrorCode() == gethResponseTooLarge {
 		return true
 	}
 	var httpErr rpc.HTTPError
-	if errors.As(err, &httpErr) {
-		return httpErr.StatusCode >= 400 && httpErr.StatusCode < 500 && httpErr.StatusCode != http.StatusTooManyRequests
+	if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusRequestEntityTooLarge {
+		return true
 	}
-	return false
+	return strings.Contains(strings.ToLower(err.Error()), "response too large")
+}
+
+// isRateLimited reports whether the endpoint refused the request for rate.
+// Retrying at once makes it worse, so the backfill stops for this cycle.
+func isRateLimited(err error) bool {
+	var httpErr rpc.HTTPError
+	return errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusTooManyRequests
+}
+
+// isTransient reports whether a whole batch failed in a way that says nothing
+// about the batch: a 5xx, a dropped connection, a timeout. Anything else (a
+// 4xx, "too large", or a response that is not a batch at all, which is how
+// some endpoints without batch support answer) is a rejection that a smaller
+// batch, down to a plain call, fixes.
+func isTransient(err error) bool {
+	var httpErr rpc.HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode >= 500
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET)
 }
