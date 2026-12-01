@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ethereum/go-ethereum"
 	ethabi "github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
@@ -949,7 +950,11 @@ func (r *RPCProvider) refreshFinalizedCheckpoint(ctx context.Context, c *ethclie
 }
 
 // fillRange pulls the blocks after start up to the current head, bounded by the
-// buffer window and by a share of the cycle deadline.
+// buffer window and by a share of the cycle deadline (see scan.go).
+//
+// Newest first: when the budget runs out the gap falls on the oldest blocks.
+// The height gauge is set from the last block published, so a gap at the new
+// end would make it lag the head.
 func (r *RPCProvider) fillRange(ctx context.Context, start uint64, c *ethclient.Client) {
 	// A load-balanced node can report a height below the last one seen, which
 	// would underflow the range below.
@@ -957,21 +962,17 @@ func (r *RPCProvider) fillRange(ctx context.Context, start uint64, c *ethclient.
 		return
 	}
 
-	// Blocks past the buffer window are evicted before anything reads them.
-	first := start + 1
-	if r.blockNumber-start > rpcBlockBufferSize {
-		first = r.blockNumber - (rpcBlockBufferSize - 1)
-
+	first, skipped := scanWindowStart(start, r.blockNumber, rpcBlockBufferSize)
+	if skipped > 0 {
 		r.logger.Warn().
 			Uint64("requested_start_block", start+1).
 			Uint64("start_block", first).
 			Uint64("end_block", r.blockNumber).
-			Uint64("skipped_blocks", first-start-1).
+			Uint64("skipped_blocks", skipped).
 			Msg("Block range exceeds the buffer capacity; filling only the newest blocks")
 	}
 
-	// The refresh steps after this one need the rest of the cycle.
-	ctx, cancel := backfillContext(ctx)
+	ctx, cancel := scanBudget(ctx)
 	defer cancel()
 
 	r.logger.Debug().
@@ -979,14 +980,15 @@ func (r *RPCProvider) fillRange(ctx context.Context, start uint64, c *ethclient.
 		Uint64("end_block", r.blockNumber).
 		Msg("Filling block range")
 
-	for i := first; i <= r.blockNumber; i++ {
+	// first >= 1, so i never wraps below zero.
+	for i := r.blockNumber; i >= first; i-- {
 		if ctx.Err() != nil {
 			r.logger.Warn().
 				Err(ctx.Err()).
-				Uint64("from", i).
-				Uint64("to", r.blockNumber).
+				Uint64("from", first).
+				Uint64("to", i).
 				Msg("Block backfill budget reached; skipping remaining")
-			break
+			return
 		}
 
 		num := new(big.Int).SetUint64(i)
@@ -997,24 +999,20 @@ func (r *RPCProvider) fillRange(ctx context.Context, start uint64, c *ethclient.
 			block, err = util.BlockByNumber(ctx, num, c)
 		}
 
+		// A load-balanced node can report a head that the node answering this
+		// request does not have yet; the older blocks are still there.
+		if errors.Is(err, ethereum.NotFound) {
+			r.logger.Debug().Uint64("block_number", i).Msg("Block not found yet")
+			continue
+		}
+
 		if err != nil {
 			r.logger.Warn().Err(err).Uint64("block_number", i).Msg("Failed to get block")
-			break
+			return
 		}
 
 		r.blockBuffer.PutBlock(block)
 	}
-}
-
-// backfillContext bounds the block backfill to half of the time left in the
-// cycle, so a slow upstream or heavy blocks cannot starve the refresh steps
-// after it. Without a deadline the backfill is bounded only by its range.
-func backfillContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return context.WithCancel(ctx)
-	}
-	return context.WithTimeout(ctx, time.Until(deadline)/2)
 }
 
 func padLeft(data []byte, size int) []byte {
@@ -1101,19 +1099,34 @@ func (r *RPCProvider) refreshMissedBlockProposal(ctx context.Context, c *ethclie
 		return nil
 	}
 
-	for i := r.prevBlockNumber + 1; i <= r.blockNumber && r.prevBlockNumber != 0; i++ {
-		var response SnapshotProposerSequence
-		err := c.Client().CallContext(ctx, &response, "bor_getSnapshotProposerSequence", hexutil.EncodeUint64(i))
-		if err != nil {
-			r.logger.Warn().Err(err).Msg("Failed to execute request for snapshot proposer sequence")
-			return err
-		}
+	// One request per block, so it gets the same budget as the backfill. Only
+	// buffered blocks are checked (the signer comes from the block), which also
+	// keeps this to the backfill's window.
+	ctx, cancel := scanBudget(ctx)
+	defer cancel()
 
+	for i := r.prevBlockNumber + 1; i <= r.blockNumber && r.prevBlockNumber != 0; i++ {
 		b, err := r.blockBuffer.GetBlock(i)
 		if err != nil {
 			continue
 		}
 		block := b.(*types.Block)
+
+		if ctx.Err() != nil {
+			r.logger.Warn().
+				Err(ctx.Err()).
+				Uint64("from", i).
+				Uint64("to", r.blockNumber).
+				Msg("Missed block proposal budget reached; skipping remaining")
+			return nil
+		}
+
+		var response SnapshotProposerSequence
+		err = c.Client().CallContext(ctx, &response, "bor_getSnapshotProposerSequence", hexutil.EncodeUint64(i))
+		if err != nil {
+			r.logger.Warn().Err(err).Msg("Failed to execute request for snapshot proposer sequence")
+			return err
+		}
 
 		bytes, err := api.Ecrecover(block.Header())
 		if err != nil {
