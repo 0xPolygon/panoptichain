@@ -37,6 +37,10 @@ import (
 	"github.com/0xPolygon/panoptichain/util"
 )
 
+// rpcBlockBufferSize is how many blocks the block buffer retains. Once full it
+// evicts the lowest number, so fillRange clamps to this window.
+const rpcBlockBufferSize = 128
+
 // RPCProvider is the generic struct for all EVM style JSON RPC services.
 type RPCProvider struct {
 	url      string
@@ -159,7 +163,7 @@ func NewRPCProvider(n network.Network, eb *observer.EventBus, cfg config.RPC) *R
 		network:                 n,
 		label:                   cfg.Label,
 		bus:                     eb,
-		blockBuffer:             blockbuffer.NewBlockBuffer(128),
+		blockBuffer:             blockbuffer.NewBlockBuffer(rpcBlockBufferSize),
 		interval:                GetInterval(cfg.Interval),
 		logger:                  logger,
 		refreshStateTime:        new(time.Duration),
@@ -450,10 +454,20 @@ func (r *RPCProvider) refreshBlockBuffer(ctx context.Context, c *ethclient.Clien
 
 	r.logger.Info().Uint64("block_number", r.blockNumber).Msg("Refreshing block state")
 
+	// Finality before the backfill. The backfill is one sequential fetch per
+	// block and, under heavy blocks, can spend the cycle deadline; a finalized
+	// fetch that then fails keeps its last value, which reads as a growing
+	// finality gap while the head keeps moving.
+	err = r.refreshFinality(ctx, c)
+
 	if r.prevBlockNumber != 0 && r.prevBlockNumber != r.blockNumber {
 		r.fillRange(ctx, r.prevBlockNumber, c)
 	}
 
+	return err
+}
+
+func (r *RPCProvider) refreshFinality(ctx context.Context, c *ethclient.Client) error {
 	finalized, err := c.HeaderByNumber(ctx, big.NewInt(int64(rpc.FinalizedBlockNumber)))
 	if err != nil {
 		r.logger.Warn().Err(err).Msg("Failed to get finalized block header")
@@ -934,14 +948,47 @@ func (r *RPCProvider) refreshFinalizedCheckpoint(ctx context.Context, c *ethclie
 	}
 }
 
-// fillRange pulls all of the blocks between the start and the current head.
+// fillRange pulls the blocks after start up to the current head, bounded by the
+// buffer window and by a share of the cycle deadline.
 func (r *RPCProvider) fillRange(ctx context.Context, start uint64, c *ethclient.Client) {
+	// A load-balanced node can report a height below the last one seen, which
+	// would underflow the range below.
+	if r.blockNumber <= start {
+		return
+	}
+
+	// Blocks past the buffer window are evicted before anything reads them.
+	first := start + 1
+	if r.blockNumber-start > rpcBlockBufferSize {
+		first = r.blockNumber - (rpcBlockBufferSize - 1)
+
+		r.logger.Warn().
+			Uint64("requested_start_block", start+1).
+			Uint64("start_block", first).
+			Uint64("end_block", r.blockNumber).
+			Uint64("skipped_blocks", first-start-1).
+			Msg("Block range exceeds the buffer capacity; filling only the newest blocks")
+	}
+
+	// The refresh steps after this one need the rest of the cycle.
+	ctx, cancel := backfillContext(ctx)
+	defer cancel()
+
 	r.logger.Debug().
-		Uint64("start_block", start).
+		Uint64("start_block", first).
 		Uint64("end_block", r.blockNumber).
 		Msg("Filling block range")
 
-	for i := start + 1; i <= r.blockNumber; i++ {
+	for i := first; i <= r.blockNumber; i++ {
+		if ctx.Err() != nil {
+			r.logger.Warn().
+				Err(ctx.Err()).
+				Uint64("from", i).
+				Uint64("to", r.blockNumber).
+				Msg("Block backfill budget reached; skipping remaining")
+			break
+		}
+
 		num := new(big.Int).SetUint64(i)
 		block, err := c.BlockByNumber(ctx, num)
 
@@ -957,6 +1004,17 @@ func (r *RPCProvider) fillRange(ctx context.Context, start uint64, c *ethclient.
 
 		r.blockBuffer.PutBlock(block)
 	}
+}
+
+// backfillContext bounds the block backfill to half of the time left in the
+// cycle, so a slow upstream or heavy blocks cannot starve the refresh steps
+// after it. Without a deadline the backfill is bounded only by its range.
+func backfillContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, time.Until(deadline)/2)
 }
 
 func padLeft(data []byte, size int) []byte {
