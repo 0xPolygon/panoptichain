@@ -24,6 +24,15 @@ const DefaultBlockLookBack uint64 = 1000
 // large batches should set a lower account_balance_batch_size.
 const DefaultAccountBalanceBatchSize uint64 = 1000
 
+// DefaultBlockBatchSize is how many full blocks the block backfill requests in
+// one JSON-RPC batch when a provider does not override it. Geth-based nodes cap
+// a batch response at 25MB; measured 2026-12-01, Amoy blocks under load were
+// ~0.8MB, so 32 of them hit the cap, while Polygon Mainnet and Ethereum ran
+// ~0.25MB and ~0.5MB. 10 leaves room for blocks to grow 3x. The backfill halves
+// the batch when the response is too large or the batch is rejected, so an
+// oversized batch degrades rather than fails.
+const DefaultBlockBatchSize uint64 = 10
+
 // DefaultAccountBalanceTimeout bounds how long the account-balance fetch may run
 // per refresh cycle when a provider does not override it. It stops a slow or
 // unresponsive gateway from stalling the rest of RefreshState. A healthy sweep
@@ -82,6 +91,7 @@ type RPC struct {
 	ExcludeBalanceTags      []string       `mapstructure:"exclude_balance_tags"`
 	BlockLookBack           *uint64        `mapstructure:"block_look_back"`
 	AccountBalanceBatchSize *uint64        `mapstructure:"account_balance_batch_size" validate:"omitempty,gt=0"`
+	BlockBatchSize          *uint64        `mapstructure:"block_batch_size" validate:"omitempty,gt=0,lte=128"`
 	AccountBalanceTimeout   *time.Duration `mapstructure:"account_balance_timeout" validate:"omitempty,gt=0"`
 	TxPool                  bool           `mapstructure:"txpool"`
 	StateSyncEvents         bool           `mapstructure:"state_sync_events"`

@@ -114,23 +114,43 @@ func (o *BlockObserver) GetCollectors() []prometheus.Collector {
 	}
 }
 
+// FinalizedHeight is a successful read of a network's finalized block height.
+type FinalizedHeight struct {
+	Height uint64
+	// ReadAt is when the header was read, which can be most of a refresh cycle
+	// before the message is published.
+	ReadAt time.Time
+}
+
 type FinalizedHeightObserver struct {
 	finalizedHeight *prometheus.GaugeVec
+	// lastRead is when the finalized height was last read successfully. The
+	// provider only publishes fresh reads, so an old value here means the
+	// finalized height gauge is stale, not that finality has stalled. A
+	// provider that has never read has no series; alerts use the process start
+	// time for that case.
+	lastRead *prometheus.GaugeVec
 }
 
 func (o *FinalizedHeightObserver) Notify(ctx context.Context, m Message) {
-	finalizedHeight := m.Data().(uint64)
-	o.finalizedHeight.WithLabelValues(m.Network().GetName(), m.Provider()).Set(float64(finalizedHeight))
+	read := m.Data().(*FinalizedHeight)
+	o.finalizedHeight.WithLabelValues(m.Network().GetName(), m.Provider()).Set(float64(read.Height))
+	o.lastRead.WithLabelValues(m.Network().GetName(), m.Provider()).Set(float64(read.ReadAt.Unix()))
 }
 
 func (o *FinalizedHeightObserver) Register(eb *EventBus) {
 	eb.Subscribe(topics.FinalizedHeight, o)
 
 	o.finalizedHeight = metrics.NewGauge(metrics.RPC, "finalized_height", "The latest known finalized block height")
+	o.lastRead = metrics.NewGauge(
+		metrics.RPC,
+		"finalized_height_read_timestamp_seconds",
+		"Unix time the finalized block height was last read successfully",
+	)
 }
 
 func (o *FinalizedHeightObserver) GetCollectors() []prometheus.Collector {
-	return []prometheus.Collector{o.finalizedHeight}
+	return []prometheus.Collector{o.finalizedHeight, o.lastRead}
 }
 
 type BogonBlockObserver struct {

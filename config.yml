@@ -231,6 +231,15 @@
     ## some gateways accept; lower it for providers whose gateway times out on
     ## large batches. Must be greater than 0.
     ##
+    ## @param block_batch_size - integer - optional - default 10
+    ## @env PANOPTICHAIN_PROVIDERS_RPC_0_BLOCK_BATCH_SIZE - integer - optional - default 10
+    ## How many full blocks the block backfill requests per JSON-RPC batch.
+    ## Geth-based nodes cap a batch response at 25MB, so keep this times the
+    ## largest expected block size under that. A batch that comes back too large
+    ## or is rejected is halved for the rest of the cycle (down to plain calls),
+    ## so an oversized value is slower, not broken; a transient gateway error
+    ## retries the same size. Must be between 1 and 128 (the block buffer size).
+    ##
     ## @param account_balance_timeout - string - optional - default 10s
     ## @env PANOPTICHAIN_PROVIDERS_RPC_0_ACCOUNT_BALANCE_TIMEOUT - string - optional - default 10s
     ## Maximum time the account-balance fetch may run per refresh cycle, in Go's

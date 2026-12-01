@@ -37,6 +37,10 @@ import (
 	"github.com/0xPolygon/panoptichain/util"
 )
 
+// rpcBlockBufferSize is how many blocks the block buffer retains. Once full it
+// evicts the lowest number, so fillRange clamps to this window.
+const rpcBlockBufferSize = 128
+
 // RPCProvider is the generic struct for all EVM style JSON RPC services.
 type RPCProvider struct {
 	url      string
@@ -63,13 +67,15 @@ type RPCProvider struct {
 	// trackedAccounts is the subset of accounts whose balances are fetched,
 	// resolved once from ExcludeBalanceTags / TrackBalances at construction.
 	trackedAccounts         []config.Account
-	timeToFinalized         *uint64
 	blockLookBack           uint64
 	accountBalanceBatchSize int
-	accountBalanceTimeout   time.Duration
-	hasTxPool               bool
-	fetchValidatorBalances  bool
-	fetchMissedProposals    bool
+	// blockBatchSize is how many full blocks the backfill requests per JSON-RPC
+	// batch (config.DefaultBlockBatchSize unless overridden).
+	blockBatchSize         int
+	accountBalanceTimeout  time.Duration
+	hasTxPool              bool
+	fetchValidatorBalances bool
+	fetchMissedProposals   bool
 
 	// PoS
 	stateSync            map[bool]*observer.StateSync
@@ -143,6 +149,13 @@ func NewRPCProvider(n network.Network, eb *observer.EventBus, cfg config.RPC) *R
 		balanceBatchSize = int(*n)
 	}
 
+	blockBatchSize := int(config.DefaultBlockBatchSize)
+	// Validation bounds this to the buffer size for top-level providers, but not
+	// for rollup overrides, which also flow through here; clamp those.
+	if n := cfg.BlockBatchSize; n != nil && *n > 0 {
+		blockBatchSize = int(min(*n, rpcBlockBufferSize))
+	}
+
 	balanceTimeout := config.DefaultAccountBalanceTimeout
 	if t := cfg.AccountBalanceTimeout; t != nil && *t > 0 {
 		balanceTimeout = *t
@@ -159,7 +172,7 @@ func NewRPCProvider(n network.Network, eb *observer.EventBus, cfg config.RPC) *R
 		network:                 n,
 		label:                   cfg.Label,
 		bus:                     eb,
-		blockBuffer:             blockbuffer.NewBlockBuffer(128),
+		blockBuffer:             blockbuffer.NewBlockBuffer(rpcBlockBufferSize),
 		interval:                GetInterval(cfg.Interval),
 		logger:                  logger,
 		refreshStateTime:        new(time.Duration),
@@ -183,6 +196,7 @@ func NewRPCProvider(n network.Network, eb *observer.EventBus, cfg config.RPC) *R
 		blockLookBack:           blb,
 		accountBalanceBatchSize: balanceBatchSize,
 		accountBalanceTimeout:   balanceTimeout,
+		blockBatchSize:          blockBatchSize,
 		hasTxPool:               cfg.TxPool,
 		fetchValidatorBalances:  fetchValidatorBalances,
 		fetchMissedProposals:    fetchMissedProposals,
@@ -201,6 +215,11 @@ func (r *RPCProvider) RefreshState(ctx context.Context) error {
 	if r.stateSyncEventsEnabled && r.contracts.StateSyncReceiverAddress != nil {
 		r.stateSyncEvents = &observer.StateSyncEvents{}
 	}
+
+	// Missed proposals are cleared before the dial for the same reason:
+	// PublishEvents runs even when RefreshState returns early, and must not
+	// republish the last cycle's, which the observer would count again.
+	r.missedBlockProposal = make(observer.MissedBlockProposal)
 
 	c, err := ethclient.DialContext(ctx, r.url)
 	if err != nil {
@@ -376,16 +395,6 @@ func (r *RPCProvider) PublishEvents(ctx context.Context) error {
 		r.bus.Publish(ctx, topics.TrustedBatch, m)
 	}
 
-	if r.timeToFinalized != nil {
-		m := observer.NewMessage(r.network, r.label, r.timeToFinalized)
-		r.bus.Publish(ctx, topics.TimeToFinalized, m)
-	}
-
-	if r.finalizedHeight > 0 {
-		m := observer.NewMessage(r.network, r.label, r.finalizedHeight)
-		r.bus.Publish(ctx, topics.FinalizedHeight, m)
-	}
-
 	if r.stakeManager != nil {
 		m := observer.NewMessage(r.network, r.label, r.stakeManager)
 		r.bus.Publish(ctx, topics.StakeManager, m)
@@ -450,27 +459,61 @@ func (r *RPCProvider) refreshBlockBuffer(ctx context.Context, c *ethclient.Clien
 
 	r.logger.Info().Uint64("block_number", r.blockNumber).Msg("Refreshing block state")
 
+	// Finality before the backfill. The backfill is bounded but can still take
+	// half the cycle under heavy blocks, and a finalized fetch that then failed
+	// kept its last value, which read as a growing finality gap.
+	err = r.refreshFinality(ctx, c)
+
 	if r.prevBlockNumber != 0 && r.prevBlockNumber != r.blockNumber {
 		r.fillRange(ctx, r.prevBlockNumber, c)
 	}
 
+	return err
+}
+
+// refreshFinality reads the finalized and latest headers and publishes them at
+// once, not with the rest of the cycle in PublishEvents: the read timestamp is
+// what alerts use to tell a stale reading from a stalled chain, and a cycle can
+// run for up to its whole deadline after the read.
+func (r *RPCProvider) refreshFinality(ctx context.Context, c *ethclient.Client) error {
+	// A failed read keeps r.finalizedHeight (the state-sync scan bounds itself
+	// by it) but publishes nothing: a stale height published as current is what
+	// paged on 2026-12-01. Alerts tell "no recent read" from the read timestamp,
+	// and fall back to the process start when there has never been one.
 	finalized, err := c.HeaderByNumber(ctx, big.NewInt(int64(rpc.FinalizedBlockNumber)))
 	if err != nil {
 		r.logger.Warn().Err(err).Msg("Failed to get finalized block header")
 		return err
 	}
 	r.finalizedHeight = finalized.Number.Uint64()
+	r.publishFinalizedHeight(ctx, &observer.FinalizedHeight{Height: r.finalizedHeight, ReadAt: time.Now()})
 
-	latest, err := c.HeaderByNumber(ctx, big.NewInt(int64(r.blockNumber)))
+	// By tag, not by r.blockNumber: a load-balanced node that has not seen that
+	// height yet would fail the lookup. A failure here costs time-to-finalized
+	// only; the finalized height above is already published.
+	latest, err := c.HeaderByNumber(ctx, nil)
 	if err != nil {
 		r.logger.Warn().Err(err).Msg("Failed to get latest block header")
 		return err
 	}
 
+	// Two nodes behind one gateway can answer these out of order.
+	if latest.Time < finalized.Time {
+		return nil
+	}
+
 	diff := latest.Time - finalized.Time
-	r.timeToFinalized = &diff
+	if r.bus != nil {
+		r.bus.Publish(ctx, topics.TimeToFinalized, observer.NewMessage(r.network, r.label, &diff))
+	}
 
 	return nil
+}
+
+func (r *RPCProvider) publishFinalizedHeight(ctx context.Context, f *observer.FinalizedHeight) {
+	if r.bus != nil {
+		r.bus.Publish(ctx, topics.FinalizedHeight, observer.NewMessage(r.network, r.label, f))
+	}
 }
 
 func (r *RPCProvider) getFilterOpts() *bind.FilterOpts {
@@ -934,29 +977,208 @@ func (r *RPCProvider) refreshFinalizedCheckpoint(ctx context.Context, c *ethclie
 	}
 }
 
-// fillRange pulls all of the blocks between the start and the current head.
+// fillRange pulls the blocks after start up to the current head, bounded by the
+// buffer window and by a share of the cycle deadline (see scan.go).
+//
+// Blocks are requested in JSON-RPC batches: one round trip per block is what
+// let heavy blocks spend the cycle. A batch that is rejected (too large, a 4xx,
+// or no batch support) is halved for the rest of the backfill, down to plain
+// calls; a transient failure (5xx, reset) retries the same batch; a 429 stops
+// the backfill for this cycle. An element that fails on its own is retried
+// alone before it counts as a failed fetch.
+//
+// Newest first: when the budget runs out the gap falls on the oldest blocks.
+// The height gauge is set from the last block published, so a gap at the new
+// end would make it lag the head.
 func (r *RPCProvider) fillRange(ctx context.Context, start uint64, c *ethclient.Client) {
+	// A load-balanced node can report a height below the last one seen, which
+	// would underflow the range below.
+	if r.blockNumber <= start {
+		return
+	}
+
+	first, skipped := scanWindowStart(start, r.blockNumber, rpcBlockBufferSize)
+	if skipped > 0 {
+		r.logger.Warn().
+			Uint64("requested_start_block", start+1).
+			Uint64("start_block", first).
+			Uint64("end_block", r.blockNumber).
+			Uint64("skipped_blocks", skipped).
+			Msg("Block range exceeds the buffer capacity; filling only the newest blocks")
+	}
+
+	ctx, cancel := scanBudget(ctx)
+	defer cancel()
+
 	r.logger.Debug().
-		Uint64("start_block", start).
+		Uint64("start_block", first).
 		Uint64("end_block", r.blockNumber).
 		Msg("Filling block range")
 
-	for i := start + 1; i <= r.blockNumber; i++ {
-		num := new(big.Int).SetUint64(i)
-		block, err := c.BlockByNumber(ctx, num)
+	batchSize := max(r.blockBatchSize, 1)
+	var errs fetchErrors
 
-		// Retry fetching the block if it's an unrecognized transaction.
-		if errors.Is(err, types.ErrTxTypeNotSupported) {
-			block, err = util.BlockByNumber(ctx, num, c)
+	// hi walks down from the head; first >= 1, so hi never wraps below zero.
+	for hi := r.blockNumber; hi >= first; {
+		if scanDeadlineReached(r.logger, ctx, first, hi, "block_backfill") {
+			return
 		}
 
-		if err != nil {
-			r.logger.Warn().Err(err).Uint64("block_number", i).Msg("Failed to get block")
-			break
+		// The next batchSize blocks at or below hi that are not buffered yet. A
+		// lagging node that briefly reported a lower head leaves blocks from the
+		// cycle before in the buffer; they are not fetched again.
+		var nums []uint64
+		lo := hi
+		for {
+			if _, err := r.blockBuffer.GetBlock(lo); err != nil {
+				nums = append(nums, lo)
+			}
+			if len(nums) == batchSize || lo == first {
+				break
+			}
+			lo--
+		}
+		if len(nums) == 0 {
+			return
 		}
 
-		r.blockBuffer.PutBlock(block)
+		var blocks []blockResult
+		if len(nums) == 1 {
+			// A plain call, not a batch of one: some endpoints reject batches.
+			block, err := r.getBlock(ctx, c, nums[0])
+			blocks = []blockResult{{number: nums[0], block: block, err: err}}
+		} else {
+			var err error
+			blocks, err = r.getBlocks(ctx, c, nums)
+			if err != nil {
+				if ctx.Err() != nil {
+					continue // reported at the top of the next iteration
+				}
+				if isRateLimited(err) {
+					r.logger.Warn().Err(err).Msg("Block backfill rate limited; stopping for this cycle")
+					return
+				}
+				if isTransient(err) {
+					// 5xx, reset, timeout: retry the same batch, counted against the
+					// same limits as a failed block.
+					if errs.failBatch(r.logger, hi, lo, first, err) {
+						return
+					}
+					continue
+				}
+				// Too large, a 4xx, or not a batch response at all (no batch
+				// support): halving reaches a plain call within a few steps.
+				batchSize = max(batchSize/2, 1)
+				r.logger.Warn().Err(err).Int("batch_size", batchSize).Msg("Block batch rejected; retrying smaller")
+				continue
+			}
+		}
+
+		// Past the node's response cap, geth fails every remaining element. That
+		// tail is refetched as a smaller batch from its newest block, not one
+		// round trip per block.
+		var tooLarge uint64
+		for _, b := range blocks {
+			if b.err != nil && len(blocks) > 1 && isResponseTooLarge(b.err) {
+				tooLarge = max(tooLarge, b.number)
+			}
+		}
+
+		for _, b := range blocks {
+			// Everything from the newest too-large block down is refetched below:
+			// keep what came back, and leave the rest to the refetch rather than
+			// retrying or counting it here.
+			if tooLarge > 0 && b.number <= tooLarge && b.err != nil {
+				continue
+			}
+
+			// Anything else (a not-found head on a lagging node, say) is retried
+			// alone; it says nothing about the batch size.
+			if b.err != nil && len(blocks) > 1 && ctx.Err() == nil {
+				b.block, b.err = r.getBlock(ctx, c, b.number)
+			}
+
+			if b.err != nil {
+				if ctx.Err() != nil {
+					continue // keep buffering the blocks this batch already returned
+				}
+				if errs.fail(r.logger, b.number, first, b.err) {
+					return
+				}
+				continue
+			}
+
+			errs.ok()
+			r.blockBuffer.PutBlock(b.block)
+		}
+
+		if tooLarge > 0 {
+			batchSize = max(batchSize/2, 1)
+			r.logger.Debug().Int("batch_size", batchSize).Msg("Block batch response too large; refetching the rest in smaller batches")
+			hi = tooLarge
+			continue
+		}
+
+		if ctx.Err() != nil {
+			continue
+		}
+		if lo == first {
+			return
+		}
+		hi = lo - 1
 	}
+}
+
+// blockResult is one block of a batched fetch, or why it failed.
+type blockResult struct {
+	number uint64
+	block  *types.Block
+	err    error
+}
+
+// getBlocks fetches the given full blocks in one JSON-RPC batch. A non-nil
+// error means the batch as a whole failed; otherwise each result carries its
+// own block or error.
+func (r *RPCProvider) getBlocks(ctx context.Context, c *ethclient.Client, nums []uint64) ([]blockResult, error) {
+	n := len(nums)
+	raws := make([]json.RawMessage, n)
+	reqs := make([]rpc.BatchElem, n)
+	for i, num := range nums {
+		reqs[i] = rpc.BatchElem{
+			Method: "eth_getBlockByNumber",
+			Args:   []any{hexutil.EncodeUint64(num), true},
+			Result: &raws[i],
+		}
+	}
+
+	if err := c.Client().BatchCallContext(ctx, reqs); err != nil {
+		return nil, err
+	}
+
+	results := make([]blockResult, n)
+	for i := range reqs {
+		results[i].number = nums[i]
+		if reqs[i].Error != nil {
+			results[i].err = reqs[i].Error
+			continue
+		}
+		results[i].block, results[i].err = util.DecodeBlock(ctx, raws[i], c)
+	}
+
+	return results, nil
+}
+
+// getBlock fetches one full block.
+func (r *RPCProvider) getBlock(ctx context.Context, c *ethclient.Client, number uint64) (*types.Block, error) {
+	num := new(big.Int).SetUint64(number)
+	block, err := c.BlockByNumber(ctx, num)
+
+	// Retry fetching the block if it's an unrecognized transaction.
+	if errors.Is(err, types.ErrTxTypeNotSupported) {
+		block, err = util.BlockByNumber(ctx, num, c)
+	}
+
+	return block, err
 }
 
 func padLeft(data []byte, size int) []byte {
@@ -1043,41 +1265,102 @@ func (r *RPCProvider) refreshMissedBlockProposal(ctx context.Context, c *ethclie
 		return nil
 	}
 
-	for i := r.prevBlockNumber + 1; i <= r.blockNumber && r.prevBlockNumber != 0; i++ {
-		var response SnapshotProposerSequence
-		err := c.Client().CallContext(ctx, &response, "bor_getSnapshotProposerSequence", hexutil.EncodeUint64(i))
-		if err != nil {
-			r.logger.Warn().Err(err).Msg("Failed to execute request for snapshot proposer sequence")
-			return err
+	// RefreshState clears r.missedBlockProposal each cycle: the observer
+	// increments a counter per entry, so an earlier cycle's entries would be
+	// counted again.
+	if r.prevBlockNumber == 0 || r.blockNumber <= r.prevBlockNumber {
+		return nil
+	}
+
+	// Only buffered blocks are checked (the signer comes from the block), which
+	// keeps this to the backfill's window (see scan.go). The proposer sequences
+	// are fetched in batches under the same kind of budget as the backfill.
+	ctx, cancel := scanBudget(ctx)
+	defer cancel()
+	first, _ := scanWindowStart(r.prevBlockNumber, r.blockNumber, rpcBlockBufferSize)
+
+	var blocks []*types.Block
+	for i := first; i <= r.blockNumber; i++ {
+		if b, err := r.blockBuffer.GetBlock(i); err == nil {
+			blocks = append(blocks, b.(*types.Block))
+		}
+	}
+
+	batchesRejected := false
+	for start := 0; start < len(blocks); start += proposerBatchSize {
+		batch := blocks[start:min(start+proposerBatchSize, len(blocks))]
+		if scanDeadlineReached(r.logger, ctx, batch[0].NumberU64(), r.blockNumber, "missed_block_proposal") {
+			return nil
 		}
 
-		b, err := r.blockBuffer.GetBlock(i)
-		if err != nil {
-			continue
-		}
-		block := b.(*types.Block)
-
-		bytes, err := api.Ecrecover(block.Header())
-		if err != nil {
-			r.logger.Warn().Err(err).Msg("Failed to get block signer")
-			continue
-		}
-
-		signer := "0x" + hex.EncodeToString(bytes)
-		if signer == response.Author {
-			continue
-		}
-
-		for _, info := range response.Signers {
-			if signer == info.Signer {
-				break
+		responses := make([]SnapshotProposerSequence, len(batch))
+		reqs := make([]rpc.BatchElem, len(batch))
+		for i, block := range batch {
+			reqs[i] = rpc.BatchElem{
+				Method: "bor_getSnapshotProposerSequence",
+				Args:   []any{hexutil.EncodeUint64(block.NumberU64())},
+				Result: &responses[i],
 			}
+		}
 
-			r.missedBlockProposal[i] = append(r.missedBlockProposal[i], info.Signer)
+		var err error
+		if !batchesRejected {
+			err = c.Client().BatchCallContext(ctx, reqs)
+		}
+		if batchesRejected || err != nil {
+			if err != nil && (ctx.Err() != nil || isTransient(err) || isRateLimited(err)) {
+				r.logger.Warn().Err(err).Msg("Failed to execute request for snapshot proposer sequence")
+				return err
+			}
+			// Batches rejected: one plain call per block, as before batching,
+			// for the rest of this scan.
+			batchesRejected = true
+			for i := range reqs {
+				if scanDeadlineReached(r.logger, ctx, batch[i].NumberU64(), r.blockNumber, "missed_block_proposal") {
+					return nil
+				}
+				reqs[i].Error = c.Client().CallContext(ctx, reqs[i].Result, reqs[i].Method, reqs[i].Args...)
+			}
+		}
+
+		for i, block := range batch {
+			if reqs[i].Error != nil {
+				r.logger.Warn().Err(reqs[i].Error).Uint64("block_number", block.NumberU64()).Msg("Failed to get snapshot proposer sequence")
+				continue
+			}
+			r.recordMissedProposal(block, &responses[i])
 		}
 	}
 
 	return nil
+}
+
+// proposerBatchSize is how many bor_getSnapshotProposerSequence calls go in one
+// batch. Each response is a small validator list, far from any response cap.
+const proposerBatchSize = 32
+
+// recordMissedProposal records the validators that were due to propose block
+// before its actual signer, if the signer was not the expected author.
+func (r *RPCProvider) recordMissedProposal(block *types.Block, response *SnapshotProposerSequence) {
+	bytes, err := api.Ecrecover(block.Header())
+	if err != nil {
+		r.logger.Warn().Err(err).Msg("Failed to get block signer")
+		return
+	}
+
+	signer := "0x" + hex.EncodeToString(bytes)
+	if signer == response.Author {
+		return
+	}
+
+	n := block.NumberU64()
+	for _, info := range response.Signers {
+		if signer == info.Signer {
+			break
+		}
+
+		r.missedBlockProposal[n] = append(r.missedBlockProposal[n], info.Signer)
+	}
 }
 
 type TxPoolStatus struct {

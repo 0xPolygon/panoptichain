@@ -314,6 +314,9 @@ func (h *HeimdallProvider) refreshBlockBuffer(ctx context.Context) uint64 {
 	}
 	h.blockNumber = bn.Uint64()
 
+	// The head is already in hand; buffering it saves fillRange refetching it.
+	h.blockBuffer.PutBlock(block)
+
 	h.logger.Debug().Uint64("block_number", h.blockNumber).Msg("Refreshing Heimdall state")
 	if h.prevBlockNumber != 0 && h.prevBlockNumber != h.blockNumber {
 		h.fillRange(ctx, h.prevBlockNumber)
@@ -328,10 +331,20 @@ func (h *HeimdallProvider) refreshBlockBuffer(ctx context.Context) uint64 {
 }
 
 func (h *HeimdallProvider) getBlock(ctx context.Context, height uint64) *observer.HeimdallBlock {
+	block, err := h.fetchBlock(ctx, height)
+	if err != nil {
+		h.logger.Warn().Err(err).Msg("Failed to get Heimdall block")
+		return nil
+	}
+	return block
+}
+
+// fetchBlock fetches one Heimdall block (0 is the latest), returning why it
+// failed rather than logging it, for callers that record failures themselves.
+func (h *HeimdallProvider) fetchBlock(ctx context.Context, height uint64) (*observer.HeimdallBlock, error) {
 	path, err := url.JoinPath(h.tendermintURL, "block")
 	if err != nil {
-		h.logger.Error().Err(err).Msg("Failed to join path when fetching Heimdall block")
-		return nil
+		return nil, fmt.Errorf("failed to join path when fetching Heimdall block: %w", err)
 	}
 
 	if height > 0 {
@@ -339,13 +352,11 @@ func (h *HeimdallProvider) getBlock(ctx context.Context, height uint64) *observe
 	}
 
 	var block observer.HeimdallBlock
-	err = api.GetJSON(ctx, path, &block)
-	if err != nil {
-		h.logger.Warn().Err(err).Msg("Failed to get Heimdall block")
-		return nil
+	if err := api.GetJSON(ctx, path, &block); err != nil {
+		return nil, err
 	}
 
-	return &block
+	return &block, nil
 }
 
 // bufferedBlock returns block i from the in-cycle block buffer (populated by
@@ -358,24 +369,6 @@ func (h *HeimdallProvider) bufferedBlock(ctx context.Context, i uint64) *observe
 	}
 
 	return h.getBlock(ctx, i)
-}
-
-// scanDeadlineReached reports whether the cycle deadline has been hit mid-scan,
-// logging the skipped [from, to] block range. Used by the per-block range scans,
-// whose skipped blocks are a hole this cycle.
-func (h *HeimdallProvider) scanDeadlineReached(ctx context.Context, from, to uint64, scan string) bool {
-	if ctx.Err() == nil {
-		return false
-	}
-
-	h.logger.Warn().
-		Err(ctx.Err()).
-		Uint64("from", from).
-		Uint64("to", to).
-		Str("scan", scan).
-		Msg("Scan deadline reached; skipping remaining")
-
-	return true
 }
 
 func (h *HeimdallProvider) getValidatorsAtHeight(ctx context.Context, height uint64) ([]*observer.HeimdallValidator, error) {
@@ -408,41 +401,62 @@ func (h *HeimdallProvider) getValidatorsAtHeight(ctx context.Context, height uin
 	return v, nil
 }
 
+// fillRange pulls the blocks after start up to the current head, bounded by the
+// buffer window and by a share of the cycle deadline (see scan.go). It runs
+// before the milestone refresh, so it must leave that step its share.
+//
+// Newest first: when the budget runs out the gap falls on the oldest blocks.
+// The height gauge is set from the last block published, so a gap at the new
+// end would make it lag the head.
 func (h *HeimdallProvider) fillRange(ctx context.Context, start uint64) {
 	// A load-balanced node can report a height below the last one seen, which
 	// would underflow the range below.
-	if h.blockNumber < start {
+	if h.blockNumber <= start {
 		return
 	}
 
-	// Blocks past the buffer window are evicted before anything reads them, and
-	// each is a sequential fetch spending cycle budget that the later refresh
-	// steps need. After an outage this range can reach several hundred blocks.
-	if h.blockNumber-start >= heimdallBlockBufferSize {
-		clamped := h.blockNumber - (heimdallBlockBufferSize - 1)
-
+	first, skipped := scanWindowStart(start, h.blockNumber, heimdallBlockBufferSize)
+	if skipped > 0 {
 		h.logger.Warn().
-			Uint64("requested_start_block", start).
-			Uint64("start_block", clamped).
+			Uint64("requested_start_block", start+1).
+			Uint64("start_block", first).
 			Uint64("end_block", h.blockNumber).
-			Uint64("skipped_blocks", clamped-start).
+			Uint64("skipped_blocks", skipped).
 			Msg("Block range exceeds the buffer capacity; filling only the newest blocks")
-
-		start = clamped
 	}
 
+	ctx, cancel := scanBudget(ctx)
+	defer cancel()
+
 	h.logger.Debug().
-		Uint64("start_block", start).
+		Uint64("start_block", first).
 		Uint64("end_block", h.blockNumber).
 		Msg("Filling block range")
 
-	for i := start; i <= h.blockNumber; i++ {
-		block := h.getBlock(ctx, i)
-		if block == nil {
-			h.logger.Warn().Uint64("block_number", i).Msg("Failed to get block")
-			break
+	// first >= 1, so i never wraps below zero.
+	var errs fetchErrors
+	for i := h.blockNumber; i >= first; i-- {
+		if scanDeadlineReached(h.logger, ctx, first, i, "block_backfill") {
+			return
 		}
 
+		// The head is buffered by refreshBlockBuffer.
+		if _, err := h.blockBuffer.GetBlock(i); err == nil {
+			continue
+		}
+
+		block, err := h.fetchBlock(ctx, i)
+		if err != nil {
+			if ctx.Err() != nil {
+				continue // reported at the top of the next iteration
+			}
+			if errs.fail(h.logger, i, first, err) {
+				return
+			}
+			continue
+		}
+
+		errs.ok()
 		h.blockBuffer.PutBlock(block)
 	}
 }
@@ -805,9 +819,20 @@ func cometBFTProposers(validators []*observer.HeimdallValidator, rounds int) ([]
 // operation this costs one extra commit fetch per block and nothing else.
 func (h *HeimdallProvider) refreshMissedBlockProposal(ctx context.Context) error {
 	rounds := make(observer.HeimdallMissedBlockProposal)
+	h.missedBlockProposal = rounds
 
-	for i := h.prevBlockNumber + 1; i <= h.blockNumber && h.prevBlockNumber != 0; i++ {
-		if h.scanDeadlineReached(ctx, i, h.blockNumber, "proposal_round") {
+	if h.prevBlockNumber == 0 || h.blockNumber <= h.prevBlockNumber {
+		return nil
+	}
+
+	// One commit fetch per height, ahead of the span refresh: bound it to the
+	// buffer window and its share of the cycle (see scan.go).
+	ctx, cancel := scanBudget(ctx)
+	defer cancel()
+	first, _ := scanWindowStart(h.prevBlockNumber, h.blockNumber, heimdallBlockBufferSize)
+
+	for i := first; i <= h.blockNumber; i++ {
+		if scanDeadlineReached(h.logger, ctx, i, h.blockNumber, "proposal_round") {
 			break
 		}
 
@@ -841,8 +866,6 @@ func (h *HeimdallProvider) refreshMissedBlockProposal(ctx context.Context) error
 
 		rounds[i] = observer.HeimdallProposalRound{Round: round, Missed: winners[:round]}
 	}
-
-	h.missedBlockProposal = rounds
 
 	return nil
 }
@@ -1232,8 +1255,19 @@ func (h *HeimdallProvider) refreshMissedVotes(ctx context.Context) {
 
 	h.logger.Debug().Msg("Refreshing missed consensus votes")
 
-	for height := h.prevBlockNumber + 1; height <= h.blockNumber && h.prevBlockNumber != 0; height++ {
-		if h.scanDeadlineReached(ctx, height, h.blockNumber, "missed_votes") {
+	if h.prevBlockNumber == 0 || h.blockNumber <= h.prevBlockNumber {
+		return
+	}
+
+	// Each height costs a paged validator-set fetch plus a commit fetch (up to
+	// 11 requests), and the fee balance refresh runs after this: bound it to the
+	// buffer window and its share of the cycle (see scan.go).
+	ctx, cancel := scanBudget(ctx)
+	defer cancel()
+	first, _ := scanWindowStart(h.prevBlockNumber, h.blockNumber, heimdallBlockBufferSize)
+
+	for height := first; height <= h.blockNumber; height++ {
+		if scanDeadlineReached(h.logger, ctx, height, h.blockNumber, "missed_votes") {
 			break
 		}
 

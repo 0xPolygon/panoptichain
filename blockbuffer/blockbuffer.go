@@ -86,8 +86,14 @@ func (b *BlockBuffer) PutBlock(block BufferedBlock) error {
 		return errors.New("failed to get buffered block number")
 	}
 
-	// Add block to map
+	// Replacing a block already held keeps its existing heap entry: a second
+	// entry for the same number would later be popped for a block already
+	// evicted, and the heap would outgrow the map.
+	_, held := b.blocks[n.Uint64()]
 	b.blocks[n.Uint64()] = block
+	if held {
+		return nil
+	}
 
 	// Add block number to min-heap
 	heap.Push(&b.numbers, n)

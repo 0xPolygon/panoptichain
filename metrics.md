@@ -400,6 +400,15 @@ Variable Labels:
 - network
 - provider
 
+### panoptichain_rpc_finalized_height_read_timestamp_seconds
+Unix time the finalized block height was last read successfully
+
+Metric Type: GaugeVec
+
+Variable Labels:
+- network
+- provider
+
 ## GasLimitObserver
 
 

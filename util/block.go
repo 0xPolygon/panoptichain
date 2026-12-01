@@ -8,6 +8,7 @@ import (
 	"math/big"
 
 	"github.com/0xPolygon/panoptichain/log"
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -43,33 +44,51 @@ type rpcBlock struct {
 // BlockByNumber gets the block given a block number.
 func BlockByNumber(ctx context.Context, n *big.Int, c *ethclient.Client) (*types.Block, error) {
 	var raw json.RawMessage
-	err := c.Client().Call(&raw, "eth_getBlockByNumber", hexutil.EncodeBig(n), true)
+	err := c.Client().CallContext(ctx, &raw, "eth_getBlockByNumber", hexutil.EncodeBig(n), true)
 	if err != nil {
 		return nil, err
 	}
 
-	return getBlock(ctx, raw, c)
+	return DecodeBlock(ctx, raw, c)
 }
 
 // BlockByHash gets the block given a block hash.
 func BlockByHash(ctx context.Context, hash common.Hash, c *ethclient.Client) (*types.Block, error) {
 	var raw json.RawMessage
-	err := c.Client().Call(&raw, "eth_getBlockByHash", hash, true)
+	err := c.Client().CallContext(ctx, &raw, "eth_getBlockByHash", hash, true)
 	if err != nil {
 		return nil, err
 	}
 
-	return getBlock(ctx, raw, c)
+	return DecodeBlock(ctx, raw, c)
 }
 
-// getBlock marshals a block given the json.RawMessage. This is lifted from
+// DecodeBlock decodes a full eth_getBlockByNumber/ByHash result. A null result
+// (a block the node does not have) is ethereum.NotFound, as with ethclient.
+//
+// It marshals a block given the json.RawMessage. This is lifted from
 // https://github.com/ethereum/go-ethereum/blob/master/ethclient/ethclient.go
 // with the change that unsupported transactions are treated as legacy
 // transactions. This allows observation of chains that use transaction types
 // that are not supported by Geth.
-func getBlock(ctx context.Context, raw json.RawMessage, c *ethclient.Client) (*types.Block, error) {
+func DecodeBlock(ctx context.Context, raw json.RawMessage, c *ethclient.Client) (*types.Block, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, ethereum.NotFound
+	}
+
 	var head *types.Header
 	if err := json.Unmarshal(raw, &head); err != nil {
+		return nil, err
+	}
+
+	// Fast path: one decode of the body. This is the backfill's hot path, and
+	// the rewrite below parses and re-marshals the whole block again.
+	var block rpcBlock
+	err := json.Unmarshal(raw, &block)
+	if err == nil {
+		return assembleBlock(ctx, head, &block, c)
+	}
+	if !errors.Is(err, types.ErrTxTypeNotSupported) {
 		return nil, err
 	}
 
@@ -111,9 +130,33 @@ func getBlock(ctx context.Context, raw json.RawMessage, c *ethclient.Client) (*t
 		return nil, err
 	}
 
-	var block rpcBlock
+	block = rpcBlock{}
 	if err := json.Unmarshal(bytes, &block); err != nil {
 		return nil, err
+	}
+
+	return assembleBlock(ctx, head, &block, c)
+}
+
+// assembleBlock builds the block from its decoded header and body, fetching any
+// uncles.
+//
+// The consistency checks are ethclient's: a lagging or pruned node can return a
+// header whose transactions or uncles it does not send. Unlike ethclient, the
+// server-supplied sender is not cached on each transaction, so types.Sender
+// recovers it (about 50us each).
+func assembleBlock(ctx context.Context, head *types.Header, block *rpcBlock, c *ethclient.Client) (*types.Block, error) {
+	if head.UncleHash == types.EmptyUncleHash && len(block.UncleHashes) > 0 {
+		return nil, errors.New("server returned non-empty uncle list but block header indicates no uncles")
+	}
+	if head.UncleHash != types.EmptyUncleHash && len(block.UncleHashes) == 0 {
+		return nil, errors.New("server returned empty uncle list but block header indicates uncles")
+	}
+	if head.TxHash == types.EmptyTxsHash && len(block.Transactions) > 0 {
+		return nil, errors.New("server returned non-empty transaction list but block header indicates no transactions")
+	}
+	if head.TxHash != types.EmptyTxsHash && len(block.Transactions) == 0 {
+		return nil, errors.New("server returned empty transaction list but block header indicates transactions")
 	}
 
 	var uncles []*types.Header
