@@ -55,6 +55,8 @@ type fakeChain struct {
 	erroring map[uint64]bool
 	// hangBelow, when set, hangs any request fetching a full block below it.
 	hangBelow uint64
+	// hangSingle hangs a plain (non-batch) full-block fetch of these heights.
+	hangSingle map[uint64]bool
 	// maxBatchElems, when set, answers batch elements past it with "response
 	// too large", as geth does past its 25MB batch response cap.
 	maxBatchElems int
@@ -155,7 +157,7 @@ func (f *fakeChain) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			f.mu.Lock()
 			f.fullAsked = append(f.fullAsked, n)
 			f.mu.Unlock()
-			if f.full == fullBlockHang || n < f.hangBelow {
+			if f.full == fullBlockHang || n < f.hangBelow || (!batch && f.hangSingle[n]) {
 				hang = true
 			}
 		}
@@ -383,7 +385,7 @@ func finalityPublishes(t *testing.T, r *RPCProvider, c *ethclient.Client) (heigh
 		// Exercise the real cycle, whose dial fails for this URL.
 		_ = r.RefreshState(context.Background())
 	} else {
-		r.finalizedReadAt, r.timeToFinalizedFresh = time.Time{}, false
+		r.finalizedReadAt = time.Time{}
 		_ = r.refreshBlockBuffer(context.Background(), c)
 	}
 	if err := r.PublishEvents(context.Background()); err != nil {
@@ -523,10 +525,14 @@ func TestRPCFillRange_StopsAfterConsecutiveErrors(t *testing.T) {
 	if got := buffered(r, 1000, 1100); len(got) != 0 {
 		t.Fatalf("buffered %v, want nothing", got)
 	}
-	// Whole batches fail and halve (10, 5, 2, 1), then single blocks fail until
-	// the cap: far fewer requests than the 100 blocks in range.
+	// Whole batches fail and halve (10, 5, 2), then plain calls fail until the
+	// leading-miss allowance runs out: far fewer requests than the 100 blocks.
 	got := chain.batches()
-	if want := []int{10, 5, 2, 1, 1, 1}; !slices.Equal(got, want) {
+	want := []int{10, 5, 2}
+	for range maxLeadingFetchErrors {
+		want = append(want, 1)
+	}
+	if !slices.Equal(got, want) {
 		t.Fatalf("batch sizes = %v, want %v", got, want)
 	}
 }
@@ -542,10 +548,10 @@ func TestRPCFillRange_ResponseTooLargeRetriesAndShrinks(t *testing.T) {
 	if got, want := buffered(r, 1000, 1030), ascending(1001, 1030); !slices.Equal(got, want) {
 		t.Fatalf("buffered %v, want every block %v", got, want)
 	}
-	for _, n := range chain.batches()[1:] {
-		if n == 10 {
-			t.Fatalf("batch sizes = %v: never shrank after a too-large response", chain.batches())
-		}
+	// The failed tail is refetched as smaller batches, never one block at a time.
+	got := chain.batches()
+	if !slices.Equal(got[:3], []int{10, 5, 2}) || slices.Contains(got, 1) {
+		t.Fatalf("batch sizes = %v, want 10, 5, 2, ... and no single-block refetches", got)
 	}
 }
 
@@ -673,5 +679,91 @@ func TestRPCFillRange_NotFoundHeadKeepsBatchSize(t *testing.T) {
 	}
 	if got, want := buffered(r, 1000, 1030), ascending(1001, 1029); !slices.Equal(got, want) {
 		t.Fatalf("buffered %v, want %v", got, want)
+	}
+}
+
+// A load-balanced node a few blocks behind the one that reported the head
+// fails the newest fetches; the rest of the window must still fill.
+func TestRPCFillRange_LaggingNodeStillFillsWindow(t *testing.T) {
+	chain := &fakeChain{missing: map[uint64]bool{1030: true, 1029: true, 1028: true, 1027: true}}
+	r, c := newBackfillProvider(t, chain, 1030)
+
+	r.fillRange(context.Background(), 1000, c)
+
+	if got, want := buffered(r, 1000, 1030), ascending(1001, 1026); !slices.Equal(got, want) {
+		t.Fatalf("buffered %v, want %v", got, want)
+	}
+}
+
+// Once a fetch has succeeded, a run of failures means the endpoint went down.
+func TestRPCFillRange_StopsOnFailuresAfterSuccess(t *testing.T) {
+	missing := map[uint64]bool{}
+	for i := uint64(1001); i <= 1027; i++ {
+		missing[i] = true
+	}
+	chain := &fakeChain{missing: missing}
+	r, c := newBackfillProvider(t, chain, 1030)
+	r.blockBatchSize = 1
+
+	r.fillRange(context.Background(), 1000, c)
+
+	if got, want := chain.asked(&chain.fullAsked), descending(1030, 1030-2-maxConsecutiveFetchErrors); !slices.Equal(got, want) {
+		t.Fatalf("asked %v, want %v", got, want)
+	}
+}
+
+// Blocks a batch already returned are buffered even if the budget runs out
+// while a failed one is being retried.
+func TestRPCFillRange_DeadlineKeepsReturnedBlocks(t *testing.T) {
+	chain := &fakeChain{missing: map[uint64]bool{1010: true}, hangSingle: map[uint64]bool{1010: true}}
+	r, c := newBackfillProvider(t, chain, 1010)
+
+	r.fillRange(cycleContext(t, time.Second), 1000, c)
+
+	if got, want := buffered(r, 1000, 1010), ascending(1001, 1009); !slices.Equal(got, want) {
+		t.Fatalf("buffered %v, want %v", got, want)
+	}
+}
+
+// Until a read succeeds, the provider reports its start as the read time, once,
+// so the series exists and ages; heights are only ever real reads.
+func TestRefreshFinality_SeedsReadTimeUntilFirstRead(t *testing.T) {
+	chain := &fakeChain{head: 1000, finalized: 990, failFinalized: true}
+	r, c := newBackfillProvider(t, chain, 1000)
+	r.startedAt = time.Now().Add(-time.Hour)
+
+	bus := observer.NewEventBus()
+	rec := new(recorder)
+	bus.Subscribe(topics.FinalizedHeight, rec)
+	r.bus, r.network = bus, &network.PolygonAmoy
+
+	_ = r.refreshFinality(context.Background(), c)
+	_ = r.refreshFinality(context.Background(), c)
+	chain.failFinalized = false
+	_ = r.refreshFinality(context.Background(), c)
+
+	deadline := time.Now().Add(time.Second)
+	for bus.Jobs() > 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.msgs) != 2 {
+		t.Fatalf("published %d messages, want the seed once and then the read", len(rec.msgs))
+	}
+	var seed, read *observer.FinalizedHeight
+	for _, m := range rec.msgs {
+		f := m.Data().(*observer.FinalizedHeight)
+		if f.Height == 0 {
+			seed = f
+		} else {
+			read = f
+		}
+	}
+	if seed == nil || !seed.ReadAt.Equal(r.startedAt) {
+		t.Fatalf("seed = %+v, want height 0 at the provider's start", seed)
+	}
+	if read == nil || read.Height != 990 {
+		t.Fatalf("read = %+v, want height 990", read)
 	}
 }

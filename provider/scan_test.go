@@ -254,15 +254,28 @@ func TestHeimdallFillRange_HeadFailureStillFillsOlderBlocks(t *testing.T) {
 	}
 }
 
-// A run of failures means the endpoint is down: stop at the cap.
+// Nothing succeeding means the endpoint is down: stop at the leading-miss cap.
 func TestHeimdallFillRange_StopsAfterConsecutiveErrors(t *testing.T) {
 	rec := &tendermintRecorder{}
 	h := newHeimdallScanProvider(t, rec, 0, 1100)
 
 	h.fillRange(context.Background(), 1000)
 
-	if got, want := rec.distinct(), descending(1100, 1100-(maxConsecutiveFetchErrors-1)); !slices.Equal(got, want) {
+	if got, want := rec.distinct(), descending(1100, 1100-(maxLeadingFetchErrors-1)); !slices.Equal(got, want) {
 		t.Fatalf("asked %v, want only %v", got, want)
+	}
+}
+
+// A Tendermint node a few heights behind the one that served the head must not
+// cost the rest of the window.
+func TestHeimdallFillRange_LaggingNodeStillFillsWindow(t *testing.T) {
+	rec := &tendermintRecorder{serve: true, failing: map[uint64]bool{1030: true, 1029: true, 1028: true, 1027: true}}
+	h := newHeimdallScanProvider(t, rec, 0, 1030)
+
+	h.fillRange(context.Background(), 1000)
+
+	if got, want := heimdallBuffered(h, 1000, 1030), ascending(1001, 1026); !slices.Equal(got, want) {
+		t.Fatalf("buffered %v, want %v", got, want)
 	}
 }
 

@@ -115,6 +115,10 @@ func (o *BlockObserver) GetCollectors() []prometheus.Collector {
 }
 
 // FinalizedHeight is a successful read of a network's finalized block height.
+//
+// A Height of 0 is the provider's start-up seed, sent if its first read fails:
+// it sets the read timestamp to the provider's start so a read that never
+// succeeds still ages as stale.
 type FinalizedHeight struct {
 	Height uint64
 	// ReadAt is when the header was read, which can be most of a refresh cycle
@@ -132,8 +136,12 @@ type FinalizedHeightObserver struct {
 
 func (o *FinalizedHeightObserver) Notify(ctx context.Context, m Message) {
 	read := m.Data().(*FinalizedHeight)
-	o.finalizedHeight.WithLabelValues(m.Network().GetName(), m.Provider()).Set(float64(read.Height))
 	o.lastRead.WithLabelValues(m.Network().GetName(), m.Provider()).Set(float64(read.ReadAt.Unix()))
+
+	// Height 0 is the provider's start-up seed: a read time with no read.
+	if read.Height > 0 {
+		o.finalizedHeight.WithLabelValues(m.Network().GetName(), m.Provider()).Set(float64(read.Height))
+	}
 }
 
 func (o *FinalizedHeightObserver) Register(eb *EventBus) {
@@ -145,14 +153,6 @@ func (o *FinalizedHeightObserver) Register(eb *EventBus) {
 		"finalized_height_read_timestamp_seconds",
 		"Unix time the finalized block height was last read successfully",
 	)
-
-	// Start every configured provider at process start. A provider whose read
-	// never succeeds would otherwise have no series at all, which alerts read
-	// as "no data" rather than as a read that has gone stale.
-	now := float64(time.Now().Unix())
-	for _, rpc := range config.Config().Providers.RPCs {
-		o.lastRead.WithLabelValues(rpc.Name, rpc.Label).Set(now)
-	}
 }
 
 func (o *FinalizedHeightObserver) GetCollectors() []prometheus.Collector {

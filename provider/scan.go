@@ -17,10 +17,15 @@ import (
 // time left in the cycle (scanBudget).
 
 // maxConsecutiveFetchErrors is how many failed fetches in a row end a
-// backfill. A single failure is skipped: newest-first, one bad head (a
-// load-balanced node that has not seen it yet) must not cost every older
-// block. A run of them means the endpoint is down, and the rest would fail too.
+// backfill once a fetch has succeeded: a run of them means the endpoint is down,
+// and the rest would fail too.
 const maxConsecutiveFetchErrors = 3
+
+// maxLeadingFetchErrors is how many failures a backfill tolerates before its
+// first success. Newest-first, the first fetches are at the head, and a
+// load-balanced node a few blocks behind the one that reported it fails all of
+// them; stopping there would cost every older block in the window.
+const maxLeadingFetchErrors = 10
 
 // scanWindowStart returns the first height of (prev, head] to scan so that at
 // most window heights are covered, and how many older heights that skips.
@@ -65,20 +70,29 @@ func scanDeadlineReached(logger zerolog.Logger, ctx context.Context, from, to ui
 
 // fetchErrors counts a backfill's consecutive failed block fetches.
 type fetchErrors struct {
-	n int
+	n         int
+	succeeded bool
 }
 
-func (f *fetchErrors) ok() { f.n = 0 }
+func (f *fetchErrors) ok() {
+	f.n = 0
+	f.succeeded = true
+}
 
 // fail records a failed fetch of block number, which is skipped and not
 // retried (the next cycle starts after this head), and reports whether the
 // backfill should stop: maxConsecutiveFetchErrors in a row means the endpoint
-// is down. A single not-found head is usually a load-balanced node that has
-// not seen it yet.
+// is down. Failures before the first success are usually a load-balanced node
+// that has not reached the head yet, so they get maxLeadingFetchErrors.
 func (f *fetchErrors) fail(logger zerolog.Logger, number, first uint64, err error) bool {
 	f.n++
 	logger.Warn().Err(err).Uint64("block_number", number).Msg("Failed to get block; skipping")
-	if f.n < maxConsecutiveFetchErrors {
+
+	limit := maxConsecutiveFetchErrors
+	if !f.succeeded {
+		limit = maxLeadingFetchErrors
+	}
+	if f.n < limit {
 		return false
 	}
 
