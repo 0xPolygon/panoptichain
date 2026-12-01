@@ -2,13 +2,17 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/0xPolygon/panoptichain/blockbuffer"
 )
 
 func TestScanWindowStart(t *testing.T) {
@@ -63,9 +67,12 @@ func TestScanBudget_NoDeadlineStaysUnbounded(t *testing.T) {
 }
 
 // tendermintRecorder records the height of every Tendermint request. With hang
-// set, requests block until cancelled; otherwise they fail at once.
+// set, requests block until cancelled; with serve set, /block answers with a
+// block for every height not in failing; otherwise requests fail at once.
 type tendermintRecorder struct {
-	hang bool
+	hang    bool
+	serve   bool
+	failing map[uint64]bool
 
 	mu      sync.Mutex
 	heights []uint64
@@ -79,6 +86,12 @@ func (rec *tendermintRecorder) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	}
 	if rec.hang {
 		<-r.Context().Done()
+		return
+	}
+	h, err := strconv.ParseUint(r.URL.Query().Get("height"), 10, 64)
+	if rec.serve && err == nil && !rec.failing[h] && strings.HasSuffix(r.URL.Path, "/block") {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"result":{"block":{"header":{"height":"%d","time":"2026-12-01T00:00:00Z"}}}}`, h)
 		return
 	}
 	http.NotFound(w, r)
@@ -107,15 +120,18 @@ func newHeimdallScanProvider(t *testing.T, rec *tendermintRecorder, prev, head u
 
 	h := newFillProvider(srv.URL, head)
 	h.prevBlockNumber = prev
+	h.blockBuffer = blockbuffer.NewBlockBuffer(heimdallBlockBufferSize)
 	return h
 }
 
-func ascending(from, to uint64) []uint64 {
-	var out []uint64
+func heimdallBuffered(h *HeimdallProvider, from, to uint64) []uint64 {
+	var got []uint64
 	for i := from; i <= to; i++ {
-		out = append(out, i)
+		if _, err := h.blockBuffer.GetBlock(i); err == nil {
+			got = append(got, i)
+		}
 	}
-	return out
+	return got
 }
 
 // The August 2026 case: a slow Tendermint API must not let the backfill spend
@@ -192,4 +208,85 @@ func TestHeimdallMissedVotes_ClampsToBufferWindow(t *testing.T) {
 		t.Fatalf("asked %d heights %d..%d, want %d heights %d..%d",
 			len(got), got[0], got[len(got)-1], len(want), want[0], want[len(want)-1])
 	}
+}
+
+// A range larger than the buffer is clamped to the newest window and fetched
+// newest first, starting after the previous head rather than refetching it.
+func TestHeimdallFillRange_ClampsNewestFirst(t *testing.T) {
+	rec := &tendermintRecorder{serve: true}
+	h := newHeimdallScanProvider(t, rec, 0, 10_000)
+
+	h.fillRange(context.Background(), 10_000-330)
+
+	want := descending(10_000, 10_000-(heimdallBlockBufferSize-1))
+	if got := rec.distinct(); !slices.Equal(got, want) {
+		t.Fatalf("asked %d heights, want %d from %d down to %d", len(got), len(want), want[0], want[len(want)-1])
+	}
+}
+
+// A range that fits starts after the previous head: refetching it re-put a
+// block the buffer already held.
+func TestHeimdallFillRange_StartsAfterPreviousHead(t *testing.T) {
+	rec := &tendermintRecorder{serve: true}
+	h := newHeimdallScanProvider(t, rec, 0, 1000)
+
+	h.fillRange(context.Background(), 995)
+
+	if got, want := rec.distinct(), descending(1000, 996); !slices.Equal(got, want) {
+		t.Fatalf("asked %v, want %v", got, want)
+	}
+	if got, want := heimdallBuffered(h, 990, 1000), ascending(996, 1000); !slices.Equal(got, want) {
+		t.Fatalf("buffered %v, want %v", got, want)
+	}
+}
+
+// A head the load-balanced node has not seen yet must not cost the older
+// blocks.
+func TestHeimdallFillRange_HeadFailureStillFillsOlderBlocks(t *testing.T) {
+	rec := &tendermintRecorder{serve: true, failing: map[uint64]bool{1005: true}}
+	h := newHeimdallScanProvider(t, rec, 0, 1005)
+
+	h.fillRange(context.Background(), 1000)
+
+	if got, want := heimdallBuffered(h, 1000, 1005), ascending(1001, 1004); !slices.Equal(got, want) {
+		t.Fatalf("buffered %v, want %v", got, want)
+	}
+}
+
+// A run of failures means the endpoint is down: stop at the cap.
+func TestHeimdallFillRange_StopsAfterConsecutiveErrors(t *testing.T) {
+	rec := &tendermintRecorder{}
+	h := newHeimdallScanProvider(t, rec, 0, 1100)
+
+	h.fillRange(context.Background(), 1000)
+
+	if got, want := rec.distinct(), descending(1100, 1100-(maxConsecutiveFetchErrors-1)); !slices.Equal(got, want) {
+		t.Fatalf("asked %v, want only %v", got, want)
+	}
+}
+
+// A node reporting a height below the last one seen must not underflow the
+// range into a huge fetch loop.
+func TestHeimdallFillRange_StartAboveLatestFetchesNothing(t *testing.T) {
+	rec := &tendermintRecorder{serve: true}
+	h := newHeimdallScanProvider(t, rec, 0, 1000)
+
+	h.fillRange(context.Background(), 1200)
+
+	if got := rec.distinct(); len(got) != 0 {
+		t.Fatalf("expected no requests, got %v", got)
+	}
+}
+
+// Missed votes costs up to 11 requests per height and the fee balance refresh
+// runs after it, so it must leave the rest of the cycle.
+func TestHeimdallMissedVotes_LeavesCycleBudget(t *testing.T) {
+	rec := &tendermintRecorder{hang: true}
+	h := newHeimdallScanProvider(t, rec, 990, 1000)
+	h.validatorIDMap = map[string]uint64{}
+
+	ctx := cycleContext(t, time.Second)
+	h.refreshMissedVotes(ctx)
+
+	assertBudgetLeft(t, ctx, 300*time.Millisecond)
 }

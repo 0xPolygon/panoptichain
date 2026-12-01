@@ -1,8 +1,10 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -14,8 +16,12 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/0xPolygon/panoptichain/blockbuffer"
+	"github.com/0xPolygon/panoptichain/network"
+	"github.com/0xPolygon/panoptichain/observer"
+	"github.com/0xPolygon/panoptichain/observer/topics"
 )
 
 // fullBlockMode is how fakeChain answers a full-block fetch, which only the
@@ -23,28 +29,57 @@ import (
 type fullBlockMode int
 
 const (
-	fullBlockFail     fullBlockMode = iota // HTTP 404: a hard error
+	fullBlockServe    fullBlockMode = iota // a real, empty block
+	fullBlockFail                          // HTTP 404 for the whole request: a hard error
 	fullBlockHang                          // block until the request is cancelled
 	fullBlockNotFound                      // JSON null: ethereum.NotFound
-	fullBlockServe                         // a real, empty block
 )
 
-// fakeChain is a JSON-RPC server for the RPC provider's per-block scans. Header
-// lookups answer at once; full-block fetches and proposer-sequence calls behave
-// as configured and record the height asked for.
+// fakeChain is a JSON-RPC server, single and batched, for the RPC provider's
+// per-block scans. Header lookups answer at once; full-block fetches and
+// proposer-sequence calls behave as configured and record what was asked.
 type fakeChain struct {
 	head      uint64
 	finalized uint64
 	full      fullBlockMode
-	// missing heights answer a full-block fetch with null, whatever full says.
+	// failFinalized makes the finalized header lookup fail.
+	failFinalized bool
+	// missing heights answer a full-block fetch with null.
 	missing map[uint64]bool
-	// hangBelow, when set, hangs full-block fetches below that height.
-	hangBelow    uint64
-	hangProposer bool
+	// erroring heights answer a full-block fetch with a JSON-RPC error, as some
+	// nodes do for a head they have not seen ("header not found").
+	erroring map[uint64]bool
+	// hangBelow, when set, hangs any request fetching a full block below it.
+	hangBelow uint64
+	// maxBatchElems, when set, answers batch elements past it with "response
+	// too large", as geth does past its 25MB batch response cap.
+	maxBatchElems int
+	// rejectBatchOver, when set, fails a whole batch longer than it with HTTP 413.
+	rejectBatchOver int
+	hangProposer    bool
 
 	mu            sync.Mutex
 	fullAsked     []uint64
+	batchSizes    []int // full-block elements per HTTP request
 	proposerAsked []uint64
+}
+
+type rpcCall struct {
+	ID     json.RawMessage   `json:"id"`
+	Method string            `json:"method"`
+	Params []json.RawMessage `json:"params"`
+}
+
+type rpcReply struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
 }
 
 func testHeader(number uint64) *types.Header {
@@ -58,10 +93,13 @@ func testHeader(number uint64) *types.Header {
 	}
 }
 
-func (f *fakeChain) record(list *[]uint64, n uint64) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	*list = append(*list, n)
+func testBlockJSON(number uint64) map[string]any {
+	body, _ := json.Marshal(testHeader(number))
+	var block map[string]any
+	_ = json.Unmarshal(body, &block)
+	block["transactions"] = []any{}
+	block["uncles"] = []any{}
+	return block
 }
 
 func (f *fakeChain) asked(list *[]uint64) []uint64 {
@@ -70,85 +108,139 @@ func (f *fakeChain) asked(list *[]uint64) []uint64 {
 	return slices.Clone(*list)
 }
 
-func (f *fakeChain) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	var call struct {
-		ID     json.RawMessage `json:"id"`
-		Method string          `json:"method"`
-		Params []json.RawMessage
+func (f *fakeChain) batches() []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.batchSizes)
+}
+
+func fullBlockNumber(call rpcCall) (uint64, bool) {
+	if call.Method != "eth_getBlockByNumber" || len(call.Params) != 2 {
+		return 0, false
 	}
-	if err := json.NewDecoder(req.Body).Decode(&call); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	var full bool
+	_ = json.Unmarshal(call.Params[1], &full)
+	if !full {
+		return 0, false
+	}
+	var tag string
+	_ = json.Unmarshal(call.Params[0], &tag)
+	n, _ := hexutil.DecodeUint64(tag)
+	return n, true
+}
+
+func (f *fakeChain) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	body, _ := io.ReadAll(req.Body)
+
+	batch := len(bytes.TrimSpace(body)) > 0 && bytes.TrimSpace(body)[0] == '['
+	var calls []rpcCall
+	if batch {
+		_ = json.Unmarshal(body, &calls)
+	} else {
+		var call rpcCall
+		_ = json.Unmarshal(body, &call)
+		calls = []rpcCall{call}
+	}
+
+	// Request-level behaviour: recorded, then hang or fail as a whole.
+	fullBlocks := 0
+	hang := false
+	for _, call := range calls {
+		if n, ok := fullBlockNumber(call); ok {
+			fullBlocks++
+			f.mu.Lock()
+			f.fullAsked = append(f.fullAsked, n)
+			f.mu.Unlock()
+			if f.full == fullBlockHang || n < f.hangBelow {
+				hang = true
+			}
+		}
+		if call.Method == "bor_getSnapshotProposerSequence" {
+			var tag string
+			_ = json.Unmarshal(call.Params[0], &tag)
+			n, _ := hexutil.DecodeUint64(tag)
+			f.mu.Lock()
+			f.proposerAsked = append(f.proposerAsked, n)
+			f.mu.Unlock()
+			hang = hang || f.hangProposer
+		}
+	}
+	if fullBlocks > 0 {
+		f.mu.Lock()
+		f.batchSizes = append(f.batchSizes, fullBlocks)
+		f.mu.Unlock()
+	}
+
+	if hang {
+		<-req.Context().Done()
+		return
+	}
+	if fullBlocks > 0 && f.full == fullBlockFail {
+		http.NotFound(w, req)
+		return
+	}
+	if batch && f.rejectBatchOver > 0 && len(calls) > f.rejectBatchOver {
+		http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 
-	reply := func(result any) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "result": result})
+	replies := make([]rpcReply, len(calls))
+	for i, call := range calls {
+		replies[i] = f.answer(call, i, batch)
 	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if batch {
+		_ = json.NewEncoder(w).Encode(replies)
+	} else {
+		_ = json.NewEncoder(w).Encode(replies[0])
+	}
+}
+
+func (f *fakeChain) answer(call rpcCall, index int, batch bool) rpcReply {
+	reply := rpcReply{JSONRPC: "2.0", ID: call.ID}
 
 	switch call.Method {
 	case "eth_blockNumber":
-		reply(hexutil.Uint64(f.head))
+		reply.Result = hexutil.Uint64(f.head)
 
 	case "eth_getBlockByNumber":
-		var tag string
-		var full bool
-		_ = json.Unmarshal(call.Params[0], &tag)
-		_ = json.Unmarshal(call.Params[1], &full)
-
+		n, full := fullBlockNumber(call)
 		if !full {
-			number := f.finalized
-			if tag != "finalized" {
-				number, _ = hexutil.DecodeUint64(tag)
+			var tag string
+			_ = json.Unmarshal(call.Params[0], &tag)
+			if tag == "finalized" {
+				if f.failFinalized {
+					reply.Error = &rpcError{Code: -32000, Message: "finalized block not available"}
+					return reply
+				}
+				reply.Result = testHeader(f.finalized)
+				return reply
 			}
-			reply(testHeader(number))
-			return
+			number, _ := hexutil.DecodeUint64(tag)
+			reply.Result = testHeader(number)
+			return reply
 		}
 
-		n, _ := hexutil.DecodeUint64(tag)
-		f.record(&f.fullAsked, n)
-
-		if n < f.hangBelow {
-			<-req.Context().Done()
-			return
-		}
-
-		if f.missing[n] {
-			reply(nil)
-			return
-		}
-
-		switch f.full {
-		case fullBlockHang:
-			<-req.Context().Done()
-		case fullBlockNotFound:
-			reply(nil)
-		case fullBlockServe:
-			body, _ := json.Marshal(testHeader(n))
-			var block map[string]any
-			_ = json.Unmarshal(body, &block)
-			block["transactions"] = []any{}
-			block["uncles"] = []any{}
-			reply(block)
+		switch {
+		case batch && f.maxBatchElems > 0 && index >= f.maxBatchElems:
+			reply.Error = &rpcError{Code: -32003, Message: "response too large"}
+		case f.erroring[n]:
+			reply.Error = &rpcError{Code: -32000, Message: "header not found"}
+		case f.missing[n] || f.full == fullBlockNotFound:
+			reply.Result = json.RawMessage("null")
 		default:
-			http.NotFound(w, req)
+			reply.Result = testBlockJSON(n)
 		}
 
 	case "bor_getSnapshotProposerSequence":
-		var tag string
-		_ = json.Unmarshal(call.Params[0], &tag)
-		n, _ := hexutil.DecodeUint64(tag)
-		f.record(&f.proposerAsked, n)
-
-		if f.hangProposer {
-			<-req.Context().Done()
-			return
-		}
-		reply(SnapshotProposerSequence{Author: "0x0"})
+		reply.Result = SnapshotProposerSequence{Author: "0x0"}
 
 	default:
-		http.Error(w, "unexpected method "+call.Method, http.StatusBadRequest)
+		reply.Error = &rpcError{Code: -32601, Message: "unexpected method " + call.Method}
 	}
+
+	return reply
 }
 
 func newBackfillProvider(t *testing.T, chain *fakeChain, prevHead uint64) (*RPCProvider, *ethclient.Client) {
@@ -166,6 +258,7 @@ func newBackfillProvider(t *testing.T, chain *fakeChain, prevHead uint64) (*RPCP
 	r := &RPCProvider{
 		blockNumber:          prevHead,
 		blockBuffer:          blockbuffer.NewBlockBuffer(rpcBlockBufferSize),
+		blockBatchSize:       10,
 		logger:               NewLogger(nil, "test"),
 		fetchMissedProposals: true,
 	}
@@ -211,6 +304,16 @@ func descending(from, to uint64) []uint64 {
 	return out
 }
 
+func ascending(from, to uint64) []uint64 {
+	var out []uint64
+	for i := from; i <= to; i++ {
+		out = append(out, i)
+	}
+	return out
+}
+
+// --- finality ---------------------------------------------------------------
+
 // The 2026-12-01 Amoy case: a backfill that spends the whole cycle deadline
 // must not cost the finality reading, because a stale finalized height reads as
 // a growing finality gap.
@@ -223,13 +326,79 @@ func TestRefreshBlockBuffer_FinalityBeforeSlowBackfill(t *testing.T) {
 		t.Fatalf("refreshBlockBuffer: %v", err)
 	}
 
-	if r.finalizedHeight != 1090 {
-		t.Fatalf("finalizedHeight = %d, want 1090", r.finalizedHeight)
+	if r.finalizedHeight != 1090 || !r.finalizedFresh {
+		t.Fatalf("finalizedHeight = %d (fresh %v), want 1090 (fresh)", r.finalizedHeight, r.finalizedFresh)
 	}
 	if r.timeToFinalized == nil || *r.timeToFinalized != 10 {
 		t.Fatalf("timeToFinalized = %v, want 10", r.timeToFinalized)
 	}
 }
+
+// recorder is an observer that keeps every message it is sent.
+type recorder struct {
+	mu   sync.Mutex
+	msgs []observer.Message
+}
+
+func (o *recorder) Notify(_ context.Context, m observer.Message) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.msgs = append(o.msgs, m)
+}
+func (o *recorder) Register(*observer.EventBus)           {}
+func (o *recorder) GetCollectors() []prometheus.Collector { return nil }
+
+func (o *recorder) count() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.msgs)
+}
+
+// finalityPublishes runs one refresh and publish and reports how many
+// FinalizedHeight and TimeToFinalized messages went out.
+func finalityPublishes(t *testing.T, r *RPCProvider, c *ethclient.Client) (heights, times int) {
+	t.Helper()
+
+	bus := observer.NewEventBus()
+	h, tt := new(recorder), new(recorder)
+	bus.Subscribe(topics.FinalizedHeight, h)
+	bus.Subscribe(topics.TimeToFinalized, tt)
+	r.bus = bus
+	r.network = &network.PolygonAmoy
+	r.refreshStateTime = new(time.Duration)
+
+	_ = r.refreshBlockBuffer(context.Background(), c)
+	if err := r.PublishEvents(context.Background()); err != nil {
+		t.Fatalf("PublishEvents: %v", err)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for bus.Jobs() > 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	return h.count(), tt.count()
+}
+
+// A failed finality read must not republish the previous value: a stale
+// finalized height published as current is exactly what paged on 2026-12-01.
+func TestPublishEvents_StaleFinalityNotPublished(t *testing.T) {
+	chain := &fakeChain{head: 1000, finalized: 990}
+	r, c := newBackfillProvider(t, chain, 1000)
+
+	if heights, times := finalityPublishes(t, r, c); heights != 1 || times != 1 {
+		t.Fatalf("fresh read: published %d heights, %d times; want 1 and 1", heights, times)
+	}
+
+	chain.failFinalized = true
+	if heights, times := finalityPublishes(t, r, c); heights != 0 || times != 0 {
+		t.Fatalf("failed read: published %d heights, %d times; want none", heights, times)
+	}
+	if r.finalizedHeight != 990 {
+		t.Fatalf("finalizedHeight = %d, want the last good 990 kept", r.finalizedHeight)
+	}
+}
+
+// --- backfill bounds --------------------------------------------------------
 
 // The backfill must stop at its share of the cycle, leaving the rest for the
 // refresh steps after it.
@@ -244,24 +413,30 @@ func TestRefreshBlockBuffer_BackfillLeavesCycleBudget(t *testing.T) {
 }
 
 // A range larger than the buffer is clamped to the newest window, fetched
-// newest first.
+// newest first in batches.
 func TestRPCFillRange_ClampsToBufferCapacityNewestFirst(t *testing.T) {
-	chain := &fakeChain{full: fullBlockNotFound}
+	chain := &fakeChain{}
 	r, c := newBackfillProvider(t, chain, 10_000)
 
 	r.fillRange(context.Background(), 10_000-330, c)
 
 	want := descending(10_000, 10_000-(rpcBlockBufferSize-1))
 	if got := chain.asked(&chain.fullAsked); !slices.Equal(got, want) {
-		t.Fatalf("requested %d blocks %v..%v, want %d blocks %v..%v",
-			len(got), got[0], got[len(got)-1], len(want), want[0], want[len(want)-1])
+		t.Fatalf("requested %d blocks, want %d from %d down to %d", len(got), len(want), want[0], want[len(want)-1])
+	}
+	if got := len(buffered(r, 0, 10_000)); got != rpcBlockBufferSize {
+		t.Fatalf("buffered %d blocks, want %d", got, rpcBlockBufferSize)
+	}
+	// 128 blocks at 10 per batch.
+	if got := chain.batches(); len(got) != 13 || got[0] != 10 || got[12] != 8 {
+		t.Fatalf("batch sizes = %v, want twelve of 10 then 8", got)
 	}
 }
 
 // A range that fits in the buffer covers exactly the blocks after the previous
-// head, newest first.
+// head, newest first, in one request.
 func TestRPCFillRange_SmallRangeNewestFirst(t *testing.T) {
-	chain := &fakeChain{full: fullBlockServe}
+	chain := &fakeChain{}
 	r, c := newBackfillProvider(t, chain, 1000)
 
 	r.fillRange(context.Background(), 995, c)
@@ -269,7 +444,10 @@ func TestRPCFillRange_SmallRangeNewestFirst(t *testing.T) {
 	if got, want := chain.asked(&chain.fullAsked), descending(1000, 996); !slices.Equal(got, want) {
 		t.Fatalf("requested %v, want %v", got, want)
 	}
-	if got, want := buffered(r, 990, 1000), []uint64{996, 997, 998, 999, 1000}; !slices.Equal(got, want) {
+	if got := chain.batches(); !slices.Equal(got, []int{5}) {
+		t.Fatalf("batch sizes = %v, want one batch of 5", got)
+	}
+	if got, want := buffered(r, 990, 1000), ascending(996, 1000); !slices.Equal(got, want) {
 		t.Fatalf("buffered %v, want %v", got, want)
 	}
 }
@@ -277,14 +455,15 @@ func TestRPCFillRange_SmallRangeNewestFirst(t *testing.T) {
 // When the budget runs out, the gap falls on the oldest blocks, so the head
 // is still published and the height gauge keeps up.
 func TestRPCFillRange_BudgetGapFallsOnOldestBlocks(t *testing.T) {
-	chain := &fakeChain{full: fullBlockServe, hangBelow: 998}
+	chain := &fakeChain{hangBelow: 998}
 	r, c := newBackfillProvider(t, chain, 1000)
+	r.blockBatchSize = 3
 
 	ctx := cycleContext(t, time.Second)
 	r.fillRange(ctx, 990, c)
 
 	assertBudgetLeft(t, ctx, 300*time.Millisecond)
-	if got, want := buffered(r, 991, 1000), []uint64{998, 999, 1000}; !slices.Equal(got, want) {
+	if got, want := buffered(r, 991, 1000), ascending(998, 1000); !slices.Equal(got, want) {
 		t.Fatalf("buffered %v, want the newest blocks %v", got, want)
 	}
 }
@@ -292,25 +471,79 @@ func TestRPCFillRange_BudgetGapFallsOnOldestBlocks(t *testing.T) {
 // A load-balanced node that has not seen the head yet answers it with null;
 // the older blocks must still be filled.
 func TestRPCFillRange_HeadNotFoundStillFillsOlderBlocks(t *testing.T) {
-	chain := &fakeChain{full: fullBlockServe, missing: map[uint64]bool{1005: true}}
+	chain := &fakeChain{missing: map[uint64]bool{1005: true}}
 	r, c := newBackfillProvider(t, chain, 1005)
 
 	r.fillRange(context.Background(), 1000, c)
 
-	if got, want := buffered(r, 1000, 1005), []uint64{1001, 1002, 1003, 1004}; !slices.Equal(got, want) {
+	if got, want := buffered(r, 1000, 1005), ascending(1001, 1004); !slices.Equal(got, want) {
 		t.Fatalf("buffered %v, want %v", got, want)
 	}
 }
 
-// A hard error stops the backfill instead of hammering a failing endpoint.
-func TestRPCFillRange_HardErrorStops(t *testing.T) {
-	chain := &fakeChain{full: fullBlockFail}
+// Some nodes answer an unseen head with an error rather than null; that must
+// not cost the older blocks either.
+func TestRPCFillRange_HeadErrorStillFillsOlderBlocks(t *testing.T) {
+	chain := &fakeChain{erroring: map[uint64]bool{1005: true}}
 	r, c := newBackfillProvider(t, chain, 1005)
 
 	r.fillRange(context.Background(), 1000, c)
 
-	if got := chain.asked(&chain.fullAsked); !slices.Equal(got, []uint64{1005}) {
-		t.Fatalf("requested %v, want only the head", got)
+	if got, want := buffered(r, 1000, 1005), ascending(1001, 1004); !slices.Equal(got, want) {
+		t.Fatalf("buffered %v, want %v", got, want)
+	}
+}
+
+// A run of failures means the endpoint is down: stop rather than spend the
+// budget on fetches that will fail too.
+func TestRPCFillRange_StopsAfterConsecutiveErrors(t *testing.T) {
+	chain := &fakeChain{full: fullBlockFail}
+	r, c := newBackfillProvider(t, chain, 1100)
+
+	r.fillRange(context.Background(), 1000, c)
+
+	if got := buffered(r, 1000, 1100); len(got) != 0 {
+		t.Fatalf("buffered %v, want nothing", got)
+	}
+	// Whole batches fail and halve (10, 5, 2, 1), then single blocks fail until
+	// the cap: far fewer requests than the 100 blocks in range.
+	got := chain.batches()
+	if want := []int{10, 5, 2, 1, 1, 1}; !slices.Equal(got, want) {
+		t.Fatalf("batch sizes = %v, want %v", got, want)
+	}
+}
+
+// Past geth's batch response cap the tail of a batch comes back as "response
+// too large". Those blocks are retried alone, and the batch shrinks.
+func TestRPCFillRange_ResponseTooLargeRetriesAndShrinks(t *testing.T) {
+	chain := &fakeChain{maxBatchElems: 4}
+	r, c := newBackfillProvider(t, chain, 1030)
+
+	r.fillRange(context.Background(), 1000, c)
+
+	if got, want := buffered(r, 1000, 1030), ascending(1001, 1030); !slices.Equal(got, want) {
+		t.Fatalf("buffered %v, want every block %v", got, want)
+	}
+	for _, n := range chain.batches()[1:] {
+		if n == 10 {
+			t.Fatalf("batch sizes = %v: never shrank after a too-large response", chain.batches())
+		}
+	}
+}
+
+// A gateway that rejects a large batch outright: halve and retry the same
+// blocks until a batch goes through.
+func TestRPCFillRange_RejectedBatchShrinks(t *testing.T) {
+	chain := &fakeChain{rejectBatchOver: 3}
+	r, c := newBackfillProvider(t, chain, 1020)
+
+	r.fillRange(context.Background(), 1000, c)
+
+	if got, want := buffered(r, 1000, 1020), ascending(1001, 1020); !slices.Equal(got, want) {
+		t.Fatalf("buffered %v, want every block %v", got, want)
+	}
+	if got := chain.batches(); got[0] != 10 || got[1] != 5 || got[2] != 2 {
+		t.Fatalf("batch sizes = %v, want 10, 5, then 2", got)
 	}
 }
 
@@ -326,6 +559,8 @@ func TestRPCFillRange_StartAboveLatestFetchesNothing(t *testing.T) {
 		t.Fatalf("expected no requests, got %v", got)
 	}
 }
+
+// --- missed block proposals -------------------------------------------------
 
 // The proposer scan makes one request per block, so it may only ask about
 // blocks the backfill buffered: never the ones the window or budget skipped.
@@ -358,4 +593,21 @@ func TestRPCMissedBlockProposal_LeavesCycleBudget(t *testing.T) {
 	_ = r.refreshMissedBlockProposal(ctx, c)
 
 	assertBudgetLeft(t, ctx, 300*time.Millisecond)
+}
+
+// The observer increments a counter per entry, so a miss from an earlier cycle
+// still in the map would be counted again on every cycle.
+func TestRPCMissedBlockProposal_ResetsEachCycle(t *testing.T) {
+	chain := &fakeChain{}
+	r, c := newBackfillProvider(t, chain, 1010)
+	r.prevBlockNumber = 1000
+	r.missedBlockProposal = observer.MissedBlockProposal{900: {"0xabc"}}
+
+	if err := r.refreshMissedBlockProposal(context.Background(), c); err != nil {
+		t.Fatalf("refreshMissedBlockProposal: %v", err)
+	}
+
+	if _, ok := r.missedBlockProposal[900]; ok {
+		t.Fatalf("missedBlockProposal still holds an earlier cycle's miss: %v", r.missedBlockProposal)
+	}
 }

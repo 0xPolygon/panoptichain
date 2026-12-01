@@ -13,6 +13,12 @@ import (
 // bounded twice: by the buffer window (scanWindowStart) and by a share of the
 // time left in the cycle (scanBudget).
 
+// maxConsecutiveFetchErrors is how many failed fetches in a row end a
+// backfill. A single failure is skipped: newest-first, one bad head (a
+// load-balanced node that has not seen it yet) must not cost every older
+// block. A run of them means the endpoint is down, and the rest would fail too.
+const maxConsecutiveFetchErrors = 3
+
 // scanWindowStart returns the first height of (prev, head] to scan so that at
 // most window heights are covered, and how many older heights that skips.
 // Heights older than the block buffer window are evicted before anything reads

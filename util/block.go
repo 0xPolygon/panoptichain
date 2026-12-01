@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/ethereum/go-ethereum"
 	"math/big"
 
 	"github.com/0xPolygon/panoptichain/log"
@@ -43,31 +44,38 @@ type rpcBlock struct {
 // BlockByNumber gets the block given a block number.
 func BlockByNumber(ctx context.Context, n *big.Int, c *ethclient.Client) (*types.Block, error) {
 	var raw json.RawMessage
-	err := c.Client().Call(&raw, "eth_getBlockByNumber", hexutil.EncodeBig(n), true)
+	err := c.Client().CallContext(ctx, &raw, "eth_getBlockByNumber", hexutil.EncodeBig(n), true)
 	if err != nil {
 		return nil, err
 	}
 
-	return getBlock(ctx, raw, c)
+	return DecodeBlock(ctx, raw, c)
 }
 
 // BlockByHash gets the block given a block hash.
 func BlockByHash(ctx context.Context, hash common.Hash, c *ethclient.Client) (*types.Block, error) {
 	var raw json.RawMessage
-	err := c.Client().Call(&raw, "eth_getBlockByHash", hash, true)
+	err := c.Client().CallContext(ctx, &raw, "eth_getBlockByHash", hash, true)
 	if err != nil {
 		return nil, err
 	}
 
-	return getBlock(ctx, raw, c)
+	return DecodeBlock(ctx, raw, c)
 }
 
-// getBlock marshals a block given the json.RawMessage. This is lifted from
+// DecodeBlock decodes a full eth_getBlockByNumber/ByHash result. A null result
+// (a block the node does not have) is ethereum.NotFound, as with ethclient.
+//
+// It marshals a block given the json.RawMessage. This is lifted from
 // https://github.com/ethereum/go-ethereum/blob/master/ethclient/ethclient.go
 // with the change that unsupported transactions are treated as legacy
 // transactions. This allows observation of chains that use transaction types
 // that are not supported by Geth.
-func getBlock(ctx context.Context, raw json.RawMessage, c *ethclient.Client) (*types.Block, error) {
+func DecodeBlock(ctx context.Context, raw json.RawMessage, c *ethclient.Client) (*types.Block, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, ethereum.NotFound
+	}
+
 	var head *types.Header
 	if err := json.Unmarshal(raw, &head); err != nil {
 		return nil, err
