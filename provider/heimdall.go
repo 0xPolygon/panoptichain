@@ -314,6 +314,9 @@ func (h *HeimdallProvider) refreshBlockBuffer(ctx context.Context) uint64 {
 	}
 	h.blockNumber = bn.Uint64()
 
+	// The head is already in hand; buffering it saves fillRange refetching it.
+	h.blockBuffer.PutBlock(block)
+
 	h.logger.Debug().Uint64("block_number", h.blockNumber).Msg("Refreshing Heimdall state")
 	if h.prevBlockNumber != 0 && h.prevBlockNumber != h.blockNumber {
 		h.fillRange(ctx, h.prevBlockNumber)
@@ -364,18 +367,7 @@ func (h *HeimdallProvider) bufferedBlock(ctx context.Context, i uint64) *observe
 // logging the skipped [from, to] block range. Used by the per-block range scans,
 // whose skipped blocks are a hole this cycle.
 func (h *HeimdallProvider) scanDeadlineReached(ctx context.Context, from, to uint64, scan string) bool {
-	if ctx.Err() == nil {
-		return false
-	}
-
-	h.logger.Warn().
-		Err(ctx.Err()).
-		Uint64("from", from).
-		Uint64("to", to).
-		Str("scan", scan).
-		Msg("Scan deadline reached; skipping remaining")
-
-	return true
+	return scanDeadlineReached(h.logger, ctx, from, to, scan)
 }
 
 func (h *HeimdallProvider) getValidatorsAtHeight(ctx context.Context, height uint64) ([]*observer.HeimdallValidator, error) {
@@ -441,10 +433,15 @@ func (h *HeimdallProvider) fillRange(ctx context.Context, start uint64) {
 		Msg("Filling block range")
 
 	// first >= 1, so i never wraps below zero.
-	errs := 0
+	var errs fetchErrors
 	for i := h.blockNumber; i >= first; i-- {
 		if h.scanDeadlineReached(ctx, first, i, "block_backfill") {
 			return
+		}
+
+		// The head is buffered by refreshBlockBuffer.
+		if _, err := h.blockBuffer.GetBlock(i); err == nil {
+			continue
 		}
 
 		block := h.getBlock(ctx, i)
@@ -452,22 +449,13 @@ func (h *HeimdallProvider) fillRange(ctx context.Context, start uint64) {
 			if ctx.Err() != nil {
 				continue // reported at the top of the next iteration
 			}
-
-			// Skipped blocks are not retried: the next cycle starts after this
-			// head. One failure is skipped, a run of them ends the backfill.
-			errs++
-			h.logger.Warn().Uint64("block_number", i).Msg("Failed to get block; skipping")
-			if errs >= maxConsecutiveFetchErrors {
-				h.logger.Warn().
-					Uint64("from", first).
-					Uint64("to", i).
-					Msg("Block backfill stopped after consecutive fetch errors")
+			if errs.fail(h.logger, i, first, errors.New("block fetch failed")) {
 				return
 			}
 			continue
 		}
 
-		errs = 0
+		errs.ok()
 		h.blockBuffer.PutBlock(block)
 	}
 }

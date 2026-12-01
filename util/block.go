@@ -81,6 +81,17 @@ func DecodeBlock(ctx context.Context, raw json.RawMessage, c *ethclient.Client) 
 		return nil, err
 	}
 
+	// Fast path: one decode of the body. This is the backfill's hot path, and
+	// the rewrite below parses and re-marshals the whole block again.
+	var block rpcBlock
+	err := json.Unmarshal(raw, &block)
+	if err == nil {
+		return assembleBlock(ctx, head, &block, c)
+	}
+	if !errors.Is(err, types.ErrTxTypeNotSupported) {
+		return nil, err
+	}
+
 	var body map[string]any
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return nil, err
@@ -119,11 +130,17 @@ func DecodeBlock(ctx context.Context, raw json.RawMessage, c *ethclient.Client) 
 		return nil, err
 	}
 
-	var block rpcBlock
+	block = rpcBlock{}
 	if err := json.Unmarshal(bytes, &block); err != nil {
 		return nil, err
 	}
 
+	return assembleBlock(ctx, head, &block, c)
+}
+
+// assembleBlock builds the block from its decoded header and body, fetching any
+// uncles.
+func assembleBlock(ctx context.Context, head *types.Header, block *rpcBlock, c *ethclient.Client) (*types.Block, error) {
 	var uncles []*types.Header
 	if len(block.UncleHashes) > 0 {
 		uncles = make([]*types.Header, len(block.UncleHashes))

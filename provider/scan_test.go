@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -289,4 +290,37 @@ func TestHeimdallMissedVotes_LeavesCycleBudget(t *testing.T) {
 	h.refreshMissedVotes(ctx)
 
 	assertBudgetLeft(t, ctx, 300*time.Millisecond)
+}
+
+// refreshBlockBuffer buffers the head it fetched, so the backfill must not ask
+// for it again.
+func TestHeimdallFillRange_SkipsBufferedHead(t *testing.T) {
+	rec := &tendermintRecorder{serve: true}
+	h := newHeimdallScanProvider(t, rec, 0, 1000)
+	h.blockBuffer.PutBlock(h.getBlock(context.Background(), 1000))
+	rec.mu.Lock()
+	rec.heights = nil
+	rec.mu.Unlock()
+
+	h.fillRange(context.Background(), 995)
+
+	if got, want := rec.distinct(), descending(999, 996); !slices.Equal(got, want) {
+		t.Fatalf("asked %v, want %v (the head is already buffered)", got, want)
+	}
+}
+
+func TestIsResponseTooLarge(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{errors.New("response too large"), true},
+		{errors.New("Response Too Large"), true},
+		{errors.New("header not found"), false},
+		{nil, false},
+	} {
+		if got := isResponseTooLarge(tc.err); got != tc.want {
+			t.Errorf("isResponseTooLarge(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
 }

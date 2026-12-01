@@ -2,7 +2,10 @@ package provider
 
 import (
 	"context"
+	"strings"
 	"time"
+
+	"github.com/rs/zerolog"
 )
 
 // Per-block scans walk every height since the last cycle, one request per
@@ -41,4 +44,55 @@ func scanBudget(ctx context.Context) (context.Context, context.CancelFunc) {
 		return context.WithCancel(ctx)
 	}
 	return context.WithTimeout(ctx, time.Until(deadline)/2)
+}
+
+// scanDeadlineReached reports whether the scan's deadline has been hit,
+// logging the skipped [from, to] range: a hole in this cycle's per-block data.
+func scanDeadlineReached(logger zerolog.Logger, ctx context.Context, from, to uint64, scan string) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+
+	logger.Warn().
+		Err(ctx.Err()).
+		Uint64("from", from).
+		Uint64("to", to).
+		Str("scan", scan).
+		Msg("Scan deadline reached; skipping remaining")
+
+	return true
+}
+
+// fetchErrors counts a backfill's consecutive failed block fetches.
+type fetchErrors struct {
+	n int
+}
+
+func (f *fetchErrors) ok() { f.n = 0 }
+
+// fail records a failed fetch of block number, which is skipped and not
+// retried (the next cycle starts after this head), and reports whether the
+// backfill should stop: maxConsecutiveFetchErrors in a row means the endpoint
+// is down. A single not-found head is usually a load-balanced node that has
+// not seen it yet.
+func (f *fetchErrors) fail(logger zerolog.Logger, number, first uint64, err error) bool {
+	f.n++
+	logger.Warn().Err(err).Uint64("block_number", number).Msg("Failed to get block; skipping")
+	if f.n < maxConsecutiveFetchErrors {
+		return false
+	}
+
+	logger.Warn().
+		Uint64("from", first).
+		Uint64("to", number).
+		Msg("Block backfill stopped after consecutive fetch errors")
+	return true
+}
+
+// isResponseTooLarge reports whether a batch element failed because the
+// node's batch response cap was reached (geth: -32003 "response too large"),
+// which a smaller batch fixes. Other per-element failures, like a not-found
+// head, say nothing about the batch size.
+func isResponseTooLarge(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "too large")
 }

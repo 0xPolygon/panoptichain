@@ -42,8 +42,12 @@ type fakeChain struct {
 	head      uint64
 	finalized uint64
 	full      fullBlockMode
-	// failFinalized makes the finalized header lookup fail.
+	// failFinalized and failLatest make those header lookups fail.
 	failFinalized bool
+	failLatest    bool
+	// rejectBatches fails every JSON-RPC batch, as endpoints without batch
+	// support do; plain calls still work.
+	rejectBatches bool
 	// missing heights answer a full-block fetch with null.
 	missing map[uint64]bool
 	// erroring heights answer a full-block fetch with a JSON-RPC error, as some
@@ -179,7 +183,7 @@ func (f *fakeChain) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		http.NotFound(w, req)
 		return
 	}
-	if batch && f.rejectBatchOver > 0 && len(calls) > f.rejectBatchOver {
+	if batch && (f.rejectBatches || (f.rejectBatchOver > 0 && len(calls) > f.rejectBatchOver)) {
 		http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -215,6 +219,14 @@ func (f *fakeChain) answer(call rpcCall, index int, batch bool) rpcReply {
 					return reply
 				}
 				reply.Result = testHeader(f.finalized)
+				return reply
+			}
+			if tag == "latest" {
+				if f.failLatest {
+					reply.Error = &rpcError{Code: -32000, Message: "header not found"}
+					return reply
+				}
+				reply.Result = testHeader(f.head)
 				return reply
 			}
 			number, _ := hexutil.DecodeUint64(tag)
@@ -326,8 +338,8 @@ func TestRefreshBlockBuffer_FinalityBeforeSlowBackfill(t *testing.T) {
 		t.Fatalf("refreshBlockBuffer: %v", err)
 	}
 
-	if r.finalizedHeight != 1090 || !r.finalizedFresh {
-		t.Fatalf("finalizedHeight = %d (fresh %v), want 1090 (fresh)", r.finalizedHeight, r.finalizedFresh)
+	if r.finalizedHeight != 1090 || r.finalizedReadAt.IsZero() {
+		t.Fatalf("finalizedHeight = %d (read at %v), want 1090 read this cycle", r.finalizedHeight, r.finalizedReadAt)
 	}
 	if r.timeToFinalized == nil || *r.timeToFinalized != 10 {
 		t.Fatalf("timeToFinalized = %v, want 10", r.timeToFinalized)
@@ -367,7 +379,13 @@ func finalityPublishes(t *testing.T, r *RPCProvider, c *ethclient.Client) (heigh
 	r.network = &network.PolygonAmoy
 	r.refreshStateTime = new(time.Duration)
 
-	_ = r.refreshBlockBuffer(context.Background(), c)
+	if c == nil {
+		// Exercise the real cycle, whose dial fails for this URL.
+		_ = r.RefreshState(context.Background())
+	} else {
+		r.finalizedReadAt, r.timeToFinalizedFresh = time.Time{}, false
+		_ = r.refreshBlockBuffer(context.Background(), c)
+	}
 	if err := r.PublishEvents(context.Background()); err != nil {
 		t.Fatalf("PublishEvents: %v", err)
 	}
@@ -595,19 +613,65 @@ func TestRPCMissedBlockProposal_LeavesCycleBudget(t *testing.T) {
 	assertBudgetLeft(t, ctx, 300*time.Millisecond)
 }
 
-// The observer increments a counter per entry, so a miss from an earlier cycle
-// still in the map would be counted again on every cycle.
-func TestRPCMissedBlockProposal_ResetsEachCycle(t *testing.T) {
-	chain := &fakeChain{}
-	r, c := newBackfillProvider(t, chain, 1010)
-	r.prevBlockNumber = 1000
-	r.missedBlockProposal = observer.MissedBlockProposal{900: {"0xabc"}}
+// The time-to-finalized lookup failing must not cost the finalized height,
+// which was read successfully.
+func TestPublishEvents_LatestFailureKeepsFinalizedHeight(t *testing.T) {
+	chain := &fakeChain{head: 1000, finalized: 990, failLatest: true}
+	r, c := newBackfillProvider(t, chain, 1000)
 
-	if err := r.refreshMissedBlockProposal(context.Background(), c); err != nil {
-		t.Fatalf("refreshMissedBlockProposal: %v", err)
+	if heights, times := finalityPublishes(t, r, c); heights != 1 || times != 0 {
+		t.Fatalf("published %d heights, %d times; want the height only", heights, times)
+	}
+}
+
+// A cycle whose dial fails returns before any refresh, but PublishEvents still
+// runs: it must not republish the last cycle's finality as a fresh read, or its
+// missed proposals for the observer to count again. The reset is at the top of
+// RefreshState, so every cycle, failed or not, starts with none.
+func TestRefreshState_DialFailureRepublishesNothing(t *testing.T) {
+	chain := &fakeChain{head: 1000, finalized: 990}
+	r, c := newBackfillProvider(t, chain, 1000)
+	if heights, _ := finalityPublishes(t, r, c); heights != 1 {
+		t.Fatalf("setup: published %d heights, want 1", heights)
 	}
 
-	if _, ok := r.missedBlockProposal[900]; ok {
-		t.Fatalf("missedBlockProposal still holds an earlier cycle's miss: %v", r.missedBlockProposal)
+	r.url = "unsupported://endpoint"
+	r.missedBlockProposal = observer.MissedBlockProposal{900: {"0xabc"}}
+
+	if heights, times := finalityPublishes(t, r, nil); heights != 0 || times != 0 {
+		t.Fatalf("after a failed dial: published %d heights, %d times; want none", heights, times)
+	}
+	if len(r.missedBlockProposal) != 0 {
+		t.Fatalf("missedBlockProposal kept %v across a failed dial", r.missedBlockProposal)
+	}
+}
+
+// An endpoint that rejects every batch must still be filled: the batch halves
+// down to plain single calls.
+func TestRPCFillRange_BatchesRejectedFallsBackToSingleCalls(t *testing.T) {
+	chain := &fakeChain{rejectBatches: true}
+	r, c := newBackfillProvider(t, chain, 1020)
+
+	r.fillRange(context.Background(), 1000, c)
+
+	if got, want := buffered(r, 1000, 1020), ascending(1001, 1020); !slices.Equal(got, want) {
+		t.Fatalf("buffered %v, want every block %v", got, want)
+	}
+}
+
+// A not-found head says nothing about batch size: it is retried alone, and the
+// rest of the window keeps full batches.
+func TestRPCFillRange_NotFoundHeadKeepsBatchSize(t *testing.T) {
+	chain := &fakeChain{missing: map[uint64]bool{1030: true}}
+	r, c := newBackfillProvider(t, chain, 1030)
+
+	r.fillRange(context.Background(), 1000, c)
+
+	// 1030..1021 (head missing), the head alone, then 1020..1011, 1010..1001.
+	if got, want := chain.batches(), []int{10, 1, 10, 10}; !slices.Equal(got, want) {
+		t.Fatalf("batch sizes = %v, want %v", got, want)
+	}
+	if got, want := buffered(r, 1000, 1030), ascending(1001, 1029); !slices.Equal(got, want) {
+		t.Fatalf("buffered %v, want %v", got, want)
 	}
 }

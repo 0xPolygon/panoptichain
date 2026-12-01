@@ -56,18 +56,21 @@ type RPCProvider struct {
 	blockNumberMu   sync.RWMutex
 	prevBlockNumber uint64
 	finalizedHeight uint64
-	// finalizedFresh is whether this cycle's finality read succeeded. A failed
-	// read keeps finalizedHeight, and publishing that stale value reads as a
-	// growing finality gap, so only fresh reads are published.
-	finalizedFresh   bool
-	blockBuffer      *blockbuffer.BlockBuffer
-	txPool           *observer.TransactionPool
-	refreshStateTime *time.Duration
-	contracts        config.Contracts
-	timeToMine       *config.TimeToMine
-	accounts         []config.Account
-	accountBalances  observer.AccountBalances
-	accountTxs       observer.AccountTxs
+	// finalizedReadAt is when this cycle read the finalized header, zero if it
+	// did not. A failed read keeps finalizedHeight, and publishing that stale
+	// value reads as a growing finality gap, so only fresh reads are published,
+	// stamped with the time of the read itself.
+	finalizedReadAt time.Time
+	// timeToFinalizedFresh is whether this cycle computed timeToFinalized.
+	timeToFinalizedFresh bool
+	blockBuffer          *blockbuffer.BlockBuffer
+	txPool               *observer.TransactionPool
+	refreshStateTime     *time.Duration
+	contracts            config.Contracts
+	timeToMine           *config.TimeToMine
+	accounts             []config.Account
+	accountBalances      observer.AccountBalances
+	accountTxs           observer.AccountTxs
 	// trackedAccounts is the subset of accounts whose balances are fetched,
 	// resolved once from ExcludeBalanceTags / TrackBalances at construction.
 	trackedAccounts         []config.Account
@@ -155,8 +158,10 @@ func NewRPCProvider(n network.Network, eb *observer.EventBus, cfg config.RPC) *R
 	}
 
 	blockBatchSize := int(config.DefaultBlockBatchSize)
-	if n := cfg.BlockBatchSize; n != nil && *n > 0 && *n <= rpcBlockBufferSize {
-		blockBatchSize = int(*n)
+	// Validation bounds this to the buffer size; clamp rather than fall back to
+	// the default so a value past it still means "as large as allowed".
+	if n := cfg.BlockBatchSize; n != nil && *n > 0 {
+		blockBatchSize = int(min(*n, rpcBlockBufferSize))
 	}
 
 	balanceTimeout := config.DefaultAccountBalanceTimeout
@@ -218,6 +223,14 @@ func (r *RPCProvider) RefreshState(ctx context.Context) error {
 	if r.stateSyncEventsEnabled && r.contracts.StateSyncReceiverAddress != nil {
 		r.stateSyncEvents = &observer.StateSyncEvents{}
 	}
+
+	// Per-cycle results are cleared before the dial for the same reason:
+	// PublishEvents runs even when RefreshState returns early, and must not
+	// republish the last cycle's finality as fresh or its missed proposals,
+	// which the observer would count again.
+	r.finalizedReadAt = time.Time{}
+	r.timeToFinalizedFresh = false
+	r.missedBlockProposal = make(observer.MissedBlockProposal)
 
 	c, err := ethclient.DialContext(ctx, r.url)
 	if err != nil {
@@ -393,13 +406,16 @@ func (r *RPCProvider) PublishEvents(ctx context.Context) error {
 		r.bus.Publish(ctx, topics.TrustedBatch, m)
 	}
 
-	if r.finalizedFresh && r.timeToFinalized != nil {
+	if r.timeToFinalizedFresh && r.timeToFinalized != nil {
 		m := observer.NewMessage(r.network, r.label, r.timeToFinalized)
 		r.bus.Publish(ctx, topics.TimeToFinalized, m)
 	}
 
-	if r.finalizedFresh && r.finalizedHeight > 0 {
-		m := observer.NewMessage(r.network, r.label, r.finalizedHeight)
+	if !r.finalizedReadAt.IsZero() && r.finalizedHeight > 0 {
+		m := observer.NewMessage(r.network, r.label, &observer.FinalizedHeight{
+			Height: r.finalizedHeight,
+			ReadAt: r.finalizedReadAt,
+		})
 		r.bus.Publish(ctx, topics.FinalizedHeight, m)
 	}
 
@@ -459,7 +475,6 @@ func (r *RPCProvider) refreshBlockBuffer(ctx context.Context, c *ethclient.Clien
 		// read it via BlockNumber(), and a transient error shouldn't make the
 		// height look unknown.
 		r.logger.Error().Err(err).Msg("Failed to get block number")
-		r.finalizedFresh = false
 		return err
 	}
 	r.blockNumberMu.Lock()
@@ -482,24 +497,31 @@ func (r *RPCProvider) refreshBlockBuffer(ctx context.Context, c *ethclient.Clien
 }
 
 func (r *RPCProvider) refreshFinality(ctx context.Context, c *ethclient.Client) error {
-	r.finalizedFresh = false
-
 	finalized, err := c.HeaderByNumber(ctx, big.NewInt(int64(rpc.FinalizedBlockNumber)))
 	if err != nil {
 		r.logger.Warn().Err(err).Msg("Failed to get finalized block header")
 		return err
 	}
 	r.finalizedHeight = finalized.Number.Uint64()
+	r.finalizedReadAt = time.Now()
 
-	latest, err := c.HeaderByNumber(ctx, big.NewInt(int64(r.blockNumber)))
+	// By tag, not by r.blockNumber: a load-balanced node that has not seen that
+	// height yet would fail the lookup. A failure here costs time-to-finalized
+	// only; the finalized height above is still good.
+	latest, err := c.HeaderByNumber(ctx, nil)
 	if err != nil {
 		r.logger.Warn().Err(err).Msg("Failed to get latest block header")
 		return err
 	}
 
+	// Two nodes behind one gateway can answer these out of order.
+	if latest.Time < finalized.Time {
+		return nil
+	}
+
 	diff := latest.Time - finalized.Time
 	r.timeToFinalized = &diff
-	r.finalizedFresh = true
+	r.timeToFinalizedFresh = true
 
 	return nil
 }
@@ -1002,16 +1024,11 @@ func (r *RPCProvider) fillRange(ctx context.Context, start uint64, c *ethclient.
 		Msg("Filling block range")
 
 	batchSize := max(r.blockBatchSize, 1)
-	errs := 0
+	var errs fetchErrors
 
 	// hi walks down from the head; first >= 1, so hi never wraps below zero.
 	for hi := r.blockNumber; hi >= first; {
-		if ctx.Err() != nil {
-			r.logger.Warn().
-				Err(ctx.Err()).
-				Uint64("from", first).
-				Uint64("to", hi).
-				Msg("Block backfill budget reached; skipping remaining")
+		if scanDeadlineReached(r.logger, ctx, first, hi, "block_backfill") {
 			return
 		}
 
@@ -1020,24 +1037,29 @@ func (r *RPCProvider) fillRange(ctx context.Context, start uint64, c *ethclient.
 			lo = hi - uint64(batchSize) + 1
 		}
 
-		blocks, err := r.getBlocks(ctx, c, hi, lo)
-		if err != nil {
-			if ctx.Err() != nil {
-				continue // reported at the top of the next iteration
-			}
-			if batchSize > 1 {
-				batchSize = max(batchSize/2, 1)
-				r.logger.Warn().Err(err).Int("batch_size", batchSize).Msg("Block batch failed; retrying smaller")
+		var blocks []blockResult
+		if hi == lo {
+			// A plain call, not a batch of one: some endpoints reject batches.
+			block, err := r.getBlock(ctx, c, hi)
+			blocks = []blockResult{{number: hi, block: block, err: err}}
+		} else {
+			var err error
+			blocks, err = r.getBlocks(ctx, c, hi, lo)
+			if err != nil {
+				if ctx.Err() == nil {
+					// Too large, rejected, or batches unsupported: halving reaches a
+					// plain call within a few steps.
+					batchSize = max(batchSize/2, 1)
+					r.logger.Warn().Err(err).Int("batch_size", batchSize).Msg("Block batch failed; retrying smaller")
+				}
 				continue
 			}
-			// Batch of one: same as a single fetch failing.
-			blocks = []blockResult{{number: hi, err: err}}
 		}
 
 		shrink := false
 		for _, b := range blocks {
-			if b.err != nil && ctx.Err() == nil && len(blocks) > 1 {
-				shrink = true
+			if b.err != nil && len(blocks) > 1 && ctx.Err() == nil {
+				shrink = shrink || isResponseTooLarge(b.err)
 				b.block, b.err = r.getBlock(ctx, c, b.number)
 			}
 
@@ -1045,29 +1067,19 @@ func (r *RPCProvider) fillRange(ctx context.Context, start uint64, c *ethclient.
 				if ctx.Err() != nil {
 					break // reported at the top of the next iteration
 				}
-
-				// Skipped blocks are not retried: the next cycle starts after this
-				// head. A not-found head is usually a load-balanced node that has
-				// not seen it yet; nodes report that as null or as an error.
-				errs++
-				r.logger.Warn().Err(b.err).Uint64("block_number", b.number).Msg("Failed to get block; skipping")
-				if errs >= maxConsecutiveFetchErrors {
-					r.logger.Warn().
-						Uint64("from", first).
-						Uint64("to", b.number).
-						Msg("Block backfill stopped after consecutive fetch errors")
+				if errs.fail(r.logger, b.number, first, b.err) {
 					return
 				}
 				continue
 			}
 
-			errs = 0
+			errs.ok()
 			r.blockBuffer.PutBlock(b.block)
 		}
 
 		if shrink && batchSize > 1 {
 			batchSize = max(batchSize/2, 1)
-			r.logger.Debug().Int("batch_size", batchSize).Msg("Block batch had failed elements; using smaller batches")
+			r.logger.Debug().Int("batch_size", batchSize).Msg("Block batch response too large; using smaller batches")
 		}
 
 		if ctx.Err() != nil {
@@ -1216,11 +1228,9 @@ func (r *RPCProvider) refreshMissedBlockProposal(ctx context.Context, c *ethclie
 		return nil
 	}
 
-	// This cycle's misses only. The observer increments a counter per entry,
-	// so carrying earlier cycles' entries would count every miss again on every
-	// cycle.
-	r.missedBlockProposal = make(observer.MissedBlockProposal)
-
+	// RefreshState clears r.missedBlockProposal each cycle: the observer
+	// increments a counter per entry, so an earlier cycle's entries would be
+	// counted again.
 	if r.prevBlockNumber == 0 || r.blockNumber <= r.prevBlockNumber {
 		return nil
 	}
@@ -1239,12 +1249,7 @@ func (r *RPCProvider) refreshMissedBlockProposal(ctx context.Context, c *ethclie
 		}
 		block := b.(*types.Block)
 
-		if ctx.Err() != nil {
-			r.logger.Warn().
-				Err(ctx.Err()).
-				Uint64("from", i).
-				Uint64("to", r.blockNumber).
-				Msg("Missed block proposal budget reached; skipping remaining")
+		if scanDeadlineReached(r.logger, ctx, i, r.blockNumber, "missed_block_proposal") {
 			return nil
 		}
 
