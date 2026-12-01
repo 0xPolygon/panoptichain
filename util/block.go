@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/ethereum/go-ethereum"
 	"math/big"
 
 	"github.com/0xPolygon/panoptichain/log"
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -140,7 +140,25 @@ func DecodeBlock(ctx context.Context, raw json.RawMessage, c *ethclient.Client) 
 
 // assembleBlock builds the block from its decoded header and body, fetching any
 // uncles.
+//
+// The consistency checks are ethclient's: a lagging or pruned node can return a
+// header whose transactions or uncles it does not send. Unlike ethclient, the
+// server-supplied sender is not cached on each transaction, so types.Sender
+// recovers it (about 50us each).
 func assembleBlock(ctx context.Context, head *types.Header, block *rpcBlock, c *ethclient.Client) (*types.Block, error) {
+	if head.UncleHash == types.EmptyUncleHash && len(block.UncleHashes) > 0 {
+		return nil, errors.New("server returned non-empty uncle list but block header indicates no uncles")
+	}
+	if head.UncleHash != types.EmptyUncleHash && len(block.UncleHashes) == 0 {
+		return nil, errors.New("server returned empty uncle list but block header indicates uncles")
+	}
+	if head.TxHash == types.EmptyTxsHash && len(block.Transactions) > 0 {
+		return nil, errors.New("server returned non-empty transaction list but block header indicates no transactions")
+	}
+	if head.TxHash != types.EmptyTxsHash && len(block.Transactions) == 0 {
+		return nil, errors.New("server returned empty transaction list but block header indicates transactions")
+	}
+
 	var uncles []*types.Header
 	if len(block.UncleHashes) > 0 {
 		uncles = make([]*types.Header, len(block.UncleHashes))

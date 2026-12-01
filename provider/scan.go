@@ -2,9 +2,12 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"strings"
 	"time"
 
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/rs/zerolog"
 )
 
@@ -109,4 +112,42 @@ func (f *fetchErrors) fail(logger zerolog.Logger, number, first uint64, err erro
 // head, say nothing about the batch size.
 func isResponseTooLarge(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "too large")
+}
+
+// failBatch records a whole batch [lo, hi] that failed transiently and will be
+// retried as is, and reports whether the backfill should stop, under the same
+// limits as failed blocks.
+func (f *fetchErrors) failBatch(logger zerolog.Logger, hi, lo, first uint64, err error) bool {
+	f.n++
+	logger.Warn().Err(err).Uint64("from", lo).Uint64("to", hi).Msg("Block batch failed; retrying")
+
+	limit := maxConsecutiveFetchErrors
+	if !f.succeeded {
+		limit = maxLeadingFetchErrors
+	}
+	if f.n < limit {
+		return false
+	}
+
+	logger.Warn().
+		Uint64("from", first).
+		Uint64("to", hi).
+		Msg("Block backfill stopped after consecutive fetch errors")
+	return true
+}
+
+// isBatchRejected reports whether a whole batch failed in a way a smaller batch
+// fixes: the response was too large, or the endpoint refused the request (4xx,
+// which is how gateways without batch support or with a size cap answer).
+// Anything else (5xx, a reset, a timeout) is transient and says nothing about
+// the batch size.
+func isBatchRejected(err error) bool {
+	if isResponseTooLarge(err) {
+		return true
+	}
+	var httpErr rpc.HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode >= 400 && httpErr.StatusCode < 500 && httpErr.StatusCode != http.StatusTooManyRequests
+	}
+	return false
 }

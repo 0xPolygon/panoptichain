@@ -363,13 +363,6 @@ func (h *HeimdallProvider) bufferedBlock(ctx context.Context, i uint64) *observe
 	return h.getBlock(ctx, i)
 }
 
-// scanDeadlineReached reports whether the cycle deadline has been hit mid-scan,
-// logging the skipped [from, to] block range. Used by the per-block range scans,
-// whose skipped blocks are a hole this cycle.
-func (h *HeimdallProvider) scanDeadlineReached(ctx context.Context, from, to uint64, scan string) bool {
-	return scanDeadlineReached(h.logger, ctx, from, to, scan)
-}
-
 func (h *HeimdallProvider) getValidatorsAtHeight(ctx context.Context, height uint64) ([]*observer.HeimdallValidator, error) {
 	const perPage = 100
 	const maxPages = 10
@@ -435,7 +428,7 @@ func (h *HeimdallProvider) fillRange(ctx context.Context, start uint64) {
 	// first >= 1, so i never wraps below zero.
 	var errs fetchErrors
 	for i := h.blockNumber; i >= first; i-- {
-		if h.scanDeadlineReached(ctx, first, i, "block_backfill") {
+		if scanDeadlineReached(h.logger, ctx, first, i, "block_backfill") {
 			return
 		}
 
@@ -831,7 +824,7 @@ func (h *HeimdallProvider) refreshMissedBlockProposal(ctx context.Context) error
 	first, _ := scanWindowStart(h.prevBlockNumber, h.blockNumber, heimdallBlockBufferSize)
 
 	for i := first; i <= h.blockNumber; i++ {
-		if h.scanDeadlineReached(ctx, i, h.blockNumber, "proposal_round") {
+		if scanDeadlineReached(h.logger, ctx, i, h.blockNumber, "proposal_round") {
 			break
 		}
 
@@ -1266,7 +1259,7 @@ func (h *HeimdallProvider) refreshMissedVotes(ctx context.Context) {
 	first, _ := scanWindowStart(h.prevBlockNumber, h.blockNumber, heimdallBlockBufferSize)
 
 	for height := first; height <= h.blockNumber; height++ {
-		if h.scanDeadlineReached(ctx, height, h.blockNumber, "missed_votes") {
+		if scanDeadlineReached(h.logger, ctx, height, h.blockNumber, "missed_votes") {
 			break
 		}
 

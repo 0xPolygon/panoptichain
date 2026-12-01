@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/rpc"
+
 	"github.com/0xPolygon/panoptichain/blockbuffer"
 )
 
@@ -334,6 +336,24 @@ func TestIsResponseTooLarge(t *testing.T) {
 	} {
 		if got := isResponseTooLarge(tc.err); got != tc.want {
 			t.Errorf("isResponseTooLarge(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestIsBatchRejected(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{errors.New("response too large"), true},
+		{rpc.HTTPError{StatusCode: http.StatusRequestEntityTooLarge}, true},
+		{rpc.HTTPError{StatusCode: http.StatusBadRequest}, true},
+		{rpc.HTTPError{StatusCode: http.StatusTooManyRequests}, false},
+		{rpc.HTTPError{StatusCode: http.StatusBadGateway}, false},
+		{errors.New("connection reset by peer"), false},
+	} {
+		if got := isBatchRejected(tc.err); got != tc.want {
+			t.Errorf("isBatchRejected(%v) = %v, want %v", tc.err, got, tc.want)
 		}
 	}
 }

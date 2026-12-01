@@ -115,10 +115,6 @@ func (o *BlockObserver) GetCollectors() []prometheus.Collector {
 }
 
 // FinalizedHeight is a successful read of a network's finalized block height.
-//
-// A Height of 0 is the provider's start-up seed, sent if its first read fails:
-// it sets the read timestamp to the provider's start so a read that never
-// succeeds still ages as stale.
 type FinalizedHeight struct {
 	Height uint64
 	// ReadAt is when the header was read, which can be most of a refresh cycle
@@ -130,18 +126,16 @@ type FinalizedHeightObserver struct {
 	finalizedHeight *prometheus.GaugeVec
 	// lastRead is when the finalized height was last read successfully. The
 	// provider only publishes fresh reads, so an old value here means the
-	// finalized height gauge is stale, not that finality has stalled.
+	// finalized height gauge is stale, not that finality has stalled. A
+	// provider that has never read has no series; alerts use the process start
+	// time for that case.
 	lastRead *prometheus.GaugeVec
 }
 
 func (o *FinalizedHeightObserver) Notify(ctx context.Context, m Message) {
 	read := m.Data().(*FinalizedHeight)
+	o.finalizedHeight.WithLabelValues(m.Network().GetName(), m.Provider()).Set(float64(read.Height))
 	o.lastRead.WithLabelValues(m.Network().GetName(), m.Provider()).Set(float64(read.ReadAt.Unix()))
-
-	// Height 0 is the provider's start-up seed: a read time with no read.
-	if read.Height > 0 {
-		o.finalizedHeight.WithLabelValues(m.Network().GetName(), m.Provider()).Set(float64(read.Height))
-	}
 }
 
 func (o *FinalizedHeightObserver) Register(eb *EventBus) {

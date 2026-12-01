@@ -48,6 +48,11 @@ type fakeChain struct {
 	// rejectBatches fails every JSON-RPC batch, as endpoints without batch
 	// support do; plain calls still work.
 	rejectBatches bool
+	// failBatches fails that many batch requests with HTTP 502, then recovers.
+	failBatches int
+	// tooLargeAt answers these heights with "response too large" in a batch.
+	tooLargeAt  map[uint64]bool
+	singleAsked []uint64
 	// missing heights answer a full-block fetch with null.
 	missing map[uint64]bool
 	// erroring heights answer a full-block fetch with a JSON-RPC error, as some
@@ -185,6 +190,20 @@ func (f *fakeChain) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		http.NotFound(w, req)
 		return
 	}
+	if !batch {
+		if n, ok := fullBlockNumber(calls[0]); ok {
+			f.mu.Lock()
+			f.singleAsked = append(f.singleAsked, n)
+			f.mu.Unlock()
+		}
+	}
+	if batch && f.failBatches > 0 {
+		f.mu.Lock()
+		f.failBatches--
+		f.mu.Unlock()
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+		return
+	}
 	if batch && (f.rejectBatches || (f.rejectBatchOver > 0 && len(calls) > f.rejectBatchOver)) {
 		http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
 		return
@@ -237,7 +256,7 @@ func (f *fakeChain) answer(call rpcCall, index int, batch bool) rpcReply {
 		}
 
 		switch {
-		case batch && f.maxBatchElems > 0 && index >= f.maxBatchElems:
+		case batch && (f.tooLargeAt[n] || (f.maxBatchElems > 0 && index >= f.maxBatchElems)):
 			reply.Error = &rpcError{Code: -32003, Message: "response too large"}
 		case f.erroring[n]:
 			reply.Error = &rpcError{Code: -32000, Message: "header not found"}
@@ -340,11 +359,8 @@ func TestRefreshBlockBuffer_FinalityBeforeSlowBackfill(t *testing.T) {
 		t.Fatalf("refreshBlockBuffer: %v", err)
 	}
 
-	if r.finalizedHeight != 1090 || r.finalizedReadAt.IsZero() {
-		t.Fatalf("finalizedHeight = %d (read at %v), want 1090 read this cycle", r.finalizedHeight, r.finalizedReadAt)
-	}
-	if r.timeToFinalized == nil || *r.timeToFinalized != 10 {
-		t.Fatalf("timeToFinalized = %v, want 10", r.timeToFinalized)
+	if r.finalizedHeight != 1090 {
+		t.Fatalf("finalizedHeight = %d, want 1090", r.finalizedHeight)
 	}
 }
 
@@ -385,7 +401,6 @@ func finalityPublishes(t *testing.T, r *RPCProvider, c *ethclient.Client) (heigh
 		// Exercise the real cycle, whose dial fails for this URL.
 		_ = r.RefreshState(context.Background())
 	} else {
-		r.finalizedReadAt = time.Time{}
 		_ = r.refreshBlockBuffer(context.Background(), c)
 	}
 	if err := r.PublishEvents(context.Background()); err != nil {
@@ -725,45 +740,63 @@ func TestRPCFillRange_DeadlineKeepsReturnedBlocks(t *testing.T) {
 	}
 }
 
-// Until a read succeeds, the provider reports its start as the read time, once,
-// so the series exists and ages; heights are only ever real reads.
-func TestRefreshFinality_SeedsReadTimeUntilFirstRead(t *testing.T) {
-	chain := &fakeChain{head: 1000, finalized: 990, failFinalized: true}
-	r, c := newBackfillProvider(t, chain, 1000)
-	r.startedAt = time.Now().Add(-time.Hour)
+// A transient gateway failure (5xx) says nothing about batch size: the batch is
+// retried as is, not halved toward one round trip per block.
+func TestRPCFillRange_TransientBatchFailureKeepsSize(t *testing.T) {
+	chain := &fakeChain{failBatches: 2}
+	r, c := newBackfillProvider(t, chain, 1020)
 
-	bus := observer.NewEventBus()
-	rec := new(recorder)
-	bus.Subscribe(topics.FinalizedHeight, rec)
-	r.bus, r.network = bus, &network.PolygonAmoy
+	r.fillRange(context.Background(), 1000, c)
 
-	_ = r.refreshFinality(context.Background(), c)
-	_ = r.refreshFinality(context.Background(), c)
-	chain.failFinalized = false
-	_ = r.refreshFinality(context.Background(), c)
-
-	deadline := time.Now().Add(time.Second)
-	for bus.Jobs() > 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	if got, want := buffered(r, 1000, 1020), ascending(1001, 1020); !slices.Equal(got, want) {
+		t.Fatalf("buffered %v, want every block %v", got, want)
 	}
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
-	if len(rec.msgs) != 2 {
-		t.Fatalf("published %d messages, want the seed once and then the read", len(rec.msgs))
+	if got := chain.batches(); !slices.Equal(got, []int{10, 10, 10, 10}) {
+		t.Fatalf("batch sizes = %v, want 10 throughout (two failed, then two good)", got)
 	}
-	var seed, read *observer.FinalizedHeight
-	for _, m := range rec.msgs {
-		f := m.Data().(*observer.FinalizedHeight)
-		if f.Height == 0 {
-			seed = f
-		} else {
-			read = f
+}
+
+// Blocks below a too-large element are refetched with the tail, so a failure
+// among them is neither retried alone nor counted until that refetch.
+func TestRPCFillRange_TooLargeRefetchDoesNotDoubleCount(t *testing.T) {
+	chain := &fakeChain{tooLargeAt: map[uint64]bool{1025: true}, missing: map[uint64]bool{1023: true}}
+	r, c := newBackfillProvider(t, chain, 1030)
+
+	r.fillRange(context.Background(), 1000, c)
+
+	want := ascending(1001, 1030)
+	want = slices.DeleteFunc(want, func(n uint64) bool { return n == 1023 })
+	if got := buffered(r, 1000, 1030); !slices.Equal(got, want) {
+		t.Fatalf("buffered %v, want %v", got, want)
+	}
+	retries := 0
+	for _, n := range chain.asked(&chain.singleAsked) {
+		if n == 1023 {
+			retries++
 		}
 	}
-	if seed == nil || !seed.ReadAt.Equal(r.startedAt) {
-		t.Fatalf("seed = %+v, want height 0 at the provider's start", seed)
+	if retries != 1 {
+		t.Fatalf("block 1023 retried alone %d times, want once (after the refetch)", retries)
 	}
-	if read == nil || read.Height != 990 {
-		t.Fatalf("read = %+v, want height 990", read)
+}
+
+// An endpoint that rejects batches still gets its proposer sequences, one
+// plain call per block as before batching.
+func TestRPCMissedBlockProposal_BatchesRejectedFallsBack(t *testing.T) {
+	chain := &fakeChain{rejectBatches: true}
+	r, c := newBackfillProvider(t, chain, 1003)
+	r.prevBlockNumber = 1000
+	for i := uint64(1001); i <= 1003; i++ {
+		r.blockBuffer.PutBlock(types.NewBlockWithHeader(testHeader(i)))
+	}
+
+	if err := r.refreshMissedBlockProposal(context.Background(), c); err != nil {
+		t.Fatalf("refreshMissedBlockProposal: %v", err)
+	}
+
+	// The rejected batch is recorded once per element, then each plain call.
+	got := chain.asked(&chain.proposerAsked)
+	if want := []uint64{1001, 1002, 1003, 1001, 1002, 1003}; !slices.Equal(got, want) {
+		t.Fatalf("proposer requests %v, want the batch then %v alone", got, want[3:])
 	}
 }

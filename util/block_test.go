@@ -25,7 +25,7 @@ func blockJSON(t *testing.T, txType string) json.RawMessage {
 		t.Fatal(err)
 	}
 
-	head, _ := json.Marshal(&types.Header{Number: big.NewInt(7), Difficulty: big.NewInt(0)})
+	head, _ := json.Marshal(&types.Header{Number: big.NewInt(7), Difficulty: big.NewInt(0), UncleHash: types.EmptyUncleHash})
 	var block map[string]any
 	_ = json.Unmarshal(head, &block)
 
@@ -69,5 +69,20 @@ func TestDecodeBlock_NullIsNotFound(t *testing.T) {
 		if _, err := DecodeBlock(context.Background(), raw, nil); !errors.Is(err, ethereum.NotFound) {
 			t.Fatalf("DecodeBlock(%q) error = %v, want ethereum.NotFound", raw, err)
 		}
+	}
+}
+
+// ethclient's consistency check: a header that commits to transactions with an
+// empty list is a node that did not send them, not an empty block.
+func TestDecodeBlock_HeaderTransactionsMismatch(t *testing.T) {
+	head, _ := json.Marshal(&types.Header{Number: big.NewInt(7), Difficulty: big.NewInt(0), TxHash: common.HexToHash("0x01"), UncleHash: types.EmptyUncleHash})
+	var block map[string]any
+	_ = json.Unmarshal(head, &block)
+	block["transactions"] = []any{}
+	block["uncles"] = []any{}
+	raw, _ := json.Marshal(block)
+
+	if _, err := DecodeBlock(context.Background(), raw, nil); err == nil {
+		t.Fatal("decoded a block whose header commits to transactions it did not include")
 	}
 }
