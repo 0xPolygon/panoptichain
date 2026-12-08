@@ -30,28 +30,37 @@ type EmptyBlockObserver struct {
 }
 
 func (o *EmptyBlockObserver) Notify(ctx context.Context, m Message) {
-	logger := NewLogger(o, m)
-
 	block := m.Data().(*types.Block)
-	if len(block.Transactions()) > 0 {
+	if !isEmptyBlock(block) {
 		return
 	}
 
+	o.counter.WithLabelValues(m.Network().GetName(), m.Provider()).Inc()
+
 	if m.Network().IsPolygonPoS() {
+		logger := NewLogger(o, m)
+
+		// The signer is for the log line only: failing to recover it must not
+		// drop the count.
 		bytes, err := api.Ecrecover(block.Header())
 		if err != nil {
-			logger.Warn().Err(err).Msg("Failed to get block signer")
+			logger.Warn().Err(err).Uint64("block_number", block.NumberU64()).Msg("Failed to get empty block signer")
 			return
 		}
-		signer := "0x" + hex.EncodeToString(bytes)
 
 		logger.Debug().
 			Uint64("block_number", block.NumberU64()).
-			Str("signer", signer).
+			Str("signer", "0x"+hex.EncodeToString(bytes)).
 			Msg("Empty block detected")
 	}
+}
 
-	o.counter.WithLabelValues(m.Network().GetName(), m.Provider()).Inc()
+// isEmptyBlock reports whether a block carries no user transactions: it used
+// no gas. A transaction count is not enough on Polygon PoS, where Bor appends
+// state-sync system transactions (type 0x7f, zero gas) to otherwise empty
+// blocks, e.g. mainnet block 98655536.
+func isEmptyBlock(block *types.Block) bool {
+	return len(block.Transactions()) == 0 || block.GasUsed() == 0
 }
 
 func (o *EmptyBlockObserver) Register(eb *EventBus) {
